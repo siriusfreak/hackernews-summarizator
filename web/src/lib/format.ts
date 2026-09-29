@@ -68,6 +68,29 @@ export function plural(n: number, one: string, few: string, many: string): strin
   }
 }
 
+/**
+ * "13 мин", "1 ч 5 мин". Минуты округляются: выпуск на 12:40 — это "13 мин".
+ * Пустая строка, если длительность неизвестна.
+ */
+export function formatDuration(totalSec: number): string {
+  if (!Number.isFinite(totalSec) || totalSec <= 0) return '';
+  const minutes = Math.max(1, Math.round(totalSec / 60));
+  if (minutes < 60) return `${minutes} мин`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest === 0 ? `${hours} ч` : `${hours} ч ${rest} мин`;
+}
+
+const sizeFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
+
+/** "7,2 МБ" / "640 КБ"; пустая строка, если размер неизвестен. */
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${sizeFormat.format(mb)} МБ`;
+  return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+}
+
 const numberFormat = new Intl.NumberFormat('ru-RU');
 
 export function formatNumber(n: number): string {

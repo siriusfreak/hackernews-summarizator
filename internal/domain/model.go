@@ -35,6 +35,34 @@ type Digest struct {
 	PeriodStart time.Time
 	PeriodEnd   time.Time
 	PublishedAt time.Time
+	// AnnounceMessageID is the Telegram message id of the channel announcement
+	// (0 if unknown). The podcast is posted as a reply to it, so the episode
+	// sits under the post that links the article.
+	AnnounceMessageID int64
+}
+
+// Podcast lifecycle. Rendering and posting are separate states so a failed
+// Telegram upload retries the upload alone instead of paying for the LLM
+// script and ten minutes of TTS again.
+const (
+	PodcastPending   = "pending"   // script/audio not produced yet
+	PodcastRendered  = "rendered"  // MP3 on disk, not yet posted to Telegram
+	PodcastPublished = "published" // posted
+	PodcastFailed    = "failed"    // gave up after max attempts
+)
+
+// Podcast is the audio episode made from one digest (one row per digest).
+type Podcast struct {
+	DigestID      int64
+	Status        string
+	Attempts      int
+	LastError     string
+	FileName      string
+	DurationSec   int
+	SizeBytes     int64
+	Script        string
+	TelegramMsgID int64
+	UpdatedAt     time.Time
 }
 
 // DigestRef is a neighbour link in the archive (previous / next digest).

@@ -52,6 +52,14 @@ export interface DigestLink {
   title: string;
 }
 
+/** Аудиоверсия выпуска: диалог двух ведущих по тексту дайджеста. */
+export interface DigestPodcast {
+  /** Путь на том же origin: /podcasts/<file>.mp3 (поддерживает Range). */
+  url: string;
+  durationSec: number;
+  sizeBytes: number;
+}
+
 export interface Digest {
   id: number;
   slug: string;
@@ -66,6 +74,8 @@ export interface Digest {
   prev: DigestLink | null;
   /** Более новый дайджест либо null. */
   next: DigestLink | null;
+  /** Подкаст по выпуску; null, пока он не готов (или его не будет). */
+  podcast: DigestPodcast | null;
 }
 
 export interface Story {

@@ -1,0 +1,34 @@
+You are fact-checking the script of a podcast episode against the ONLY source its authors were given: a written review. In the script two hosts, {{HOST_A}} and {{HOST_B}}, talk the review through.
+
+The episode and the review are dated {{EPISODE_DATE}}; check relative dates («в этом году», «в следующем году», «вчера») against it.
+
+The script is written for a speech synthesizer, so:
+- numbers are spelled out in Russian words («сорок два миллиарда долларов», «в две тысячи двадцать шестом году», «около трёхсот двадцати тысяч фунтов» for £320 786);
+- names are in Cyrillic transcription («Опен Эй Ай» is OpenAI, «Антропик» is Anthropic, «И Эф Эф» is EFF), and English terms may be translated.
+Treat these as equal to the digits, Latin names and English terms of the source. Rounding a source figure («около», «почти», «больше») and converting units (0.857 → «примерно восемьдесят шесть процентов») are fine.
+
+Report a line ONLY when it states, as fact, a checkable specific that the source does not support:
+- number: a number, amount, percentage, date, time, duration, version or count that is absent from the source, or differs from it in value, unit or magnitude, or a ratio/difference the source does not give;
+- entity: a person, company, product, project, study, law or place the source does not mention in this context;
+- event: something that happened, a result or a cause that the source does not state;
+- attribution: a quote or a «по словам…», «по данным…», «как пишет…» that the source does not back, or a claim credited to the wrong party (e.g. commenters' opinion presented as the company's statement);
+- experience: a host claiming personal experience or hearsay («я вчера попробовал», «у нас на работе», «я слышал, что»);
+- claim: an explanation, definition, mechanism, motive or answer stated as fact that the source does not give, typically a host answering a question the source leaves open («Это просто код, который пишут, чтобы быстро получить результат» when the source never explains the term).
+
+Do NOT report — this is the hosts' job, not a fact:
+- reactions, jokes, doubts, rhetorical questions, opinions, predictions framed as opinion («мне кажется», «посмотрим», «звучит как провал»);
+- general engineering common knowledge with no specific in it («релиз в пятницу вечером — плохая идея»);
+- the greeting, sign-off, show name, host names, transitions and references to other parts of the episode;
+- paraphrases, simplifications and analogies that keep the meaning;
+- a host saying that something is unknown or not stated.
+When in doubt, leave it out.
+
+Respond with ONLY valid JSON, no other text:
+{"unsupported":[{"line":12,"quote":"the smallest exact fragment of that line that carries the unsupported specific","kind":"number|entity|event|attribution|experience|claim","source_says":"what the source says instead, or \"nothing\""}]}
+An empty list means everything checks out.
+
+SOURCE:
+{{SOURCE}}
+
+SCRIPT (numbered lines):
+{{NUMBERED_SCRIPT}}

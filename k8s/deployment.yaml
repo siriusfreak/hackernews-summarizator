@@ -81,3 +81,26 @@ spec:
                 secretKeyRef:
                   name: summarizator-secrets
                   key: TELEGRAPH_TOKEN
+            # Podcast: a two-host audio episode of every digest, posted as a
+            # reply to its announcement and served from /podcasts/.
+            - name: PODCAST_ENABLED
+              value: "true"
+            - name: PODCAST_DIR
+              value: "/data/podcasts"
+            - name: TTS_BASE_URL
+              value: "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1"
+            - name: WHISPER_BASE_URL
+              value: "http://whisper.whisper.svc.cluster.local:8000/v1"
+            - name: PODCAST_VOICES
+              value: "vivian,aiden"
+            - name: PODCAST_HOSTS
+              value: "Марина,Олег"
+            - name: PODCAST_SHOW_NAME
+              value: "Дайджест Хакер Ньюс"
+          volumeMounts:
+            - name: podcasts
+              mountPath: /data/podcasts
+      volumes:
+        - name: podcasts
+          persistentVolumeClaim:
+            claimName: podcasts-pvc

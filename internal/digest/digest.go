@@ -58,6 +58,7 @@ type Generator struct {
 	siteBaseURL string
 	ivRHash     string
 	logger      *slog.Logger
+	onPublished []func()
 }
 
 // New wires the digest generator. judge is a SEPARATE model used to fact-check
@@ -84,6 +85,18 @@ func New(
 		siteBaseURL: siteBaseURL,
 		ivRHash:     ivRHash,
 		logger:      logger,
+	}
+}
+
+// OnPublished registers fn to run after each digest is saved, whether or not
+// its channel announcement then succeeds: the podcast worker hooks in here to
+// start at once instead of waiting for its next poll, and a digest whose
+// announcement failed still deserves a podcast (posted standalone). fn runs
+// synchronously at the end of Run, so it must not block. Register hooks
+// before the first Run; a nil fn is ignored.
+func (g *Generator) OnPublished(fn func()) {
+	if fn != nil {
+		g.onPublished = append(g.onPublished, fn)
 	}
 }
 
@@ -177,10 +190,14 @@ func (g *Generator) Run(ctx context.Context, since, until time.Time) error {
 		PeriodStart: since,
 		PeriodEnd:   until,
 	}
-	if err := g.store.SaveDigest(ctx, d); err != nil {
+	id, err := g.store.SaveDigest(ctx, d)
+	if err != nil {
 		return fmt.Errorf("save digest: %w", err)
 	}
-	g.logger.Info("digest: saved", "url", url, "words", len(strings.Fields(article)))
+	g.logger.Info("digest: saved", "id", id, "url", url, "words", len(strings.Fields(article)))
+	// Deferred so the hooks run after the announcement id is stored (the
+	// podcast replies to it) and still run when announcing fails.
+	defer g.firePublished()
 
 	announce := fmt.Sprintf("%s<b>%s</b>\n\n%s\n\n<a href=\"%s\">Читать полностью →</a>",
 		tglink.PreviewAnchor(url, g.ivRHash), escapeHTML(ol.Title), escapeHTML(shortSummary(intro)), url)
@@ -191,6 +208,12 @@ func (g *Generator) Run(ctx context.Context, since, until time.Time) error {
 		return fmt.Errorf("telegram announce (digest is at %s): %w", url, err)
 	}
 
+	// The announcement already went out; losing its id only means the podcast
+	// is posted standalone instead of as a reply, so this must not fail the run.
+	if err := g.store.SetDigestAnnouncement(ctx, id, msgID); err != nil {
+		g.logger.Warn("digest: could not store announcement id", "err", err, "digest_id", id, "message_id", msgID)
+	}
+
 	// Pinning needs the "pin messages" admin right. Without it the announcement
 	// still stands — losing the pin must not fail (and thus re-run) the digest.
 	if err := g.telegram.Pin(ctx, msgID); err != nil {
@@ -199,6 +222,12 @@ func (g *Generator) Run(ctx context.Context, since, until time.Time) error {
 
 	g.logger.Info("digest: done", "url", url, "sections", len(written))
 	return nil
+}
+
+func (g *Generator) firePublished() {
+	for _, fn := range g.onPublished {
+		fn()
+	}
 }
 
 // uniqueSlug builds the public URL segment, e.g. "2026-08-01" and, for the

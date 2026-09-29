@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -23,17 +26,23 @@ type Store interface {
 	ListStories(ctx context.Context, f domain.StoryFilter) ([]domain.Summary, int, error)
 	StoryByID(ctx context.Context, source, externalID string) (domain.Summary, error)
 	TopTags(ctx context.Context, limit int) ([]domain.TagCount, error)
+	// DigestPodcast reports the digest's episode; ok is true only once an MP3
+	// was rendered.
+	DigestPodcast(ctx context.Context, digestID int64) (domain.Podcast, bool, error)
 }
 
 type Server struct {
 	store   Store
 	assets  fs.FS
 	baseURL string
-	logger  *slog.Logger
+	// podcastDir holds the rendered MP3s; "" turns the /podcasts route and the
+	// digest's "podcast" field off.
+	podcastDir string
+	logger     *slog.Logger
 }
 
-func NewServer(st Store, assets fs.FS, baseURL string, logger *slog.Logger) *Server {
-	return &Server{store: st, assets: assets, baseURL: baseURL, logger: logger}
+func NewServer(st Store, assets fs.FS, baseURL, podcastDir string, logger *slog.Logger) *Server {
+	return &Server{store: st, assets: assets, baseURL: baseURL, podcastDir: podcastDir, logger: logger}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -44,6 +53,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stories", s.listStories)
 	mux.HandleFunc("GET /api/stories/{source}/{id}", s.getStory)
 	mux.HandleFunc("GET /api/tags", s.listTags)
+	if s.podcastDir != "" {
+		// Both patterns are more specific than "/", so an episode (or a 404 for
+		// a bad name) never falls through to the SPA's index.html — an <audio>
+		// element fed HTML just shows a broken player.
+		mux.HandleFunc("GET /podcasts/{file}", s.getPodcast)
+		mux.HandleFunc("GET /podcasts/", http.NotFound)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -137,7 +153,94 @@ func (s *Server) getDigest(w http.ResponseWriter, r *http.Request) {
 		Sources:     toLinks(d.Sources),
 		Prev:        toRef(prev),
 		Next:        toRef(next),
+		Podcast:     s.podcastFor(r.Context(), d.ID),
 	})
+}
+
+// podcastFor describes the digest's episode for the page, or nil when there is
+// none to play. The article is the page's point, so a podcast lookup failure
+// only hides the player instead of failing the response.
+func (s *Server) podcastFor(ctx context.Context, digestID int64) *podcast {
+	if s.podcastDir == "" {
+		return nil
+	}
+	p, ok, err := s.store.DigestPodcast(ctx, digestID)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.logger.Warn("web: podcast lookup failed", "digest_id", digestID, "err", err)
+		}
+		return nil
+	}
+	if !ok || p.FileName == "" {
+		return nil
+	}
+	// Advertise only what /podcasts will actually serve: a row can outlive its
+	// file (a lost volume, a local run against the production database).
+	f, info, err := s.openPodcast(p.FileName)
+	if err != nil {
+		s.logger.Warn("web: podcast file unavailable", "digest_id", digestID, "file", p.FileName, "err", err)
+		return nil
+	}
+	_ = f.Close()
+
+	size := p.SizeBytes
+	if size <= 0 {
+		size = info.Size()
+	}
+	return &podcast{
+		URL:         "/podcasts/" + p.FileName,
+		DurationSec: p.DurationSec,
+		SizeBytes:   size,
+	}
+}
+
+// podcastFileRe is the only shape of name the worker writes
+// ("hn-digest-<slug>.mp3"). Matching it before touching the disk rules out
+// traversal ("..", "/", "%2F" after unescaping) and hidden or temp files.
+var podcastFileRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.mp3$`)
+
+// getPodcast streams one episode. http.ServeContent answers Range requests,
+// which the browser's player needs to seek and Safari needs to play at all.
+func (s *Server) getPodcast(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("file")
+	f, info, err := s.openPodcast(name)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			s.logger.Warn("web: podcast open failed", "file", name, "err", err)
+		}
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "audio/mpeg")
+	// Episodes never change once written; a day of caching spares the pod
+	// re-sending megabytes on every replay without pinning a file forever.
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	http.ServeContent(w, r, name, info.ModTime(), f)
+}
+
+// openPodcast opens a validated episode name inside podcastDir. os.OpenInRoot
+// also refuses symlinks that lead out of the directory. Any rejection wraps
+// fs.ErrNotExist so callers answer 404 without logging noise.
+func (s *Server) openPodcast(name string) (*os.File, fs.FileInfo, error) {
+	if !podcastFileRe.MatchString(name) {
+		return nil, nil, fmt.Errorf("podcast name %q: %w", name, fs.ErrNotExist)
+	}
+	f, err := os.OpenInRoot(s.podcastDir, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("podcast %q is not a regular file: %w", name, fs.ErrNotExist)
+	}
+	return f, info, nil
 }
 
 func (s *Server) listStories(w http.ResponseWriter, r *http.Request) {
@@ -211,6 +314,13 @@ type digestDetail struct {
 	Sources     []link    `json:"sources"`
 	Prev        *ref      `json:"prev"`
 	Next        *ref      `json:"next"`
+	Podcast     *podcast  `json:"podcast"`
+}
+
+type podcast struct {
+	URL         string `json:"url"`
+	DurationSec int    `json:"durationSec"`
+	SizeBytes   int64  `json:"sizeBytes"`
 }
 
 type link struct {

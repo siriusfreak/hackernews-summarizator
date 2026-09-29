@@ -1,0 +1,13 @@
+# Rendered podcast MP3s (~7 MB per episode, two a day). ReadWriteMany so a
+# rolling update can mount it on another node while the old pod still runs.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: podcasts-pvc
+  namespace: hackernews
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-client
+  resources:
+    requests:
+      storage: 10Gi

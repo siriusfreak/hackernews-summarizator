@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"time"
 
@@ -14,24 +16,77 @@ import (
 	"hackernews-summarizator/internal/tglink"
 )
 
+// defaultAPIBase is the public Bot API. Tests and the end-to-end check point
+// the client at an httptest server instead (WithAPIBase).
+const defaultAPIBase = "https://api.telegram.org"
+
 type Client struct {
 	siteBaseURL string
 	ivRHash     string
 	token       string
 	chatID      string
+	apiBase     string
 	http        *http.Client
+	// upload is separate from http: a ~10 MB sendAudio outlives the 10 s budget
+	// that is right for text messages.
+	upload *http.Client
+	// retryBackoff is the pause before re-sending an upload after a network
+	// error (multiplied by the attempt number); tests shrink it.
+	retryBackoff time.Duration
+}
+
+// Option adjusts a Client built by NewClientWithOptions.
+type Option func(*Client)
+
+// WithAPIBase points the client at another Bot API origin (an httptest server,
+// a self-hosted telegram-bot-api). A trailing slash is ignored.
+func WithAPIBase(url string) Option {
+	return func(c *Client) {
+		if url = strings.TrimRight(url, "/"); url != "" {
+			c.apiBase = url
+		}
+	}
 }
 
 // NewClient builds the bot client. siteBaseURL is the public origin of the web
 // UI; posts link there for the full text.
 func NewClient(token, chatID, siteBaseURL, ivRHash string) *Client {
-	return &Client{
-		token:       token,
-		chatID:      chatID,
-		siteBaseURL: siteBaseURL,
-		ivRHash:     ivRHash,
-		http:        &http.Client{Timeout: 10 * time.Second},
+	return NewClientWithOptions(token, chatID, siteBaseURL, ivRHash)
+}
+
+// NewClientWithOptions is NewClient with overrides; NewClient keeps its
+// signature so existing callers are untouched.
+func NewClientWithOptions(token, chatID, siteBaseURL, ivRHash string, opts ...Option) *Client {
+	c := &Client{
+		token:        token,
+		chatID:       chatID,
+		siteBaseURL:  siteBaseURL,
+		ivRHash:      ivRHash,
+		apiBase:      defaultAPIBase,
+		http:         &http.Client{Timeout: 10 * time.Second},
+		upload:       &http.Client{Timeout: uploadTimeout},
+		retryBackoff: 3 * time.Second,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+// methodURL builds a Bot API endpoint. The URL embeds the token, so it must
+// never reach an error message or a log line — see redact.
+func (c *Client) methodURL(method string) string {
+	return fmt.Sprintf("%s/bot%s/%s", c.apiBase, c.token, method)
+}
+
+// redact strips the request URL (and with it the bot token) from a transport
+// error: *url.Error prints the full URL, token included, before the cause.
+func redact(err error) error {
+	var uerr *neturl.Error
+	if errors.As(err, &uerr) {
+		return uerr.Err
+	}
+	return err
 }
 
 // ChatID returns the default chat ID this client posts to.
@@ -115,7 +170,7 @@ func (c *Client) callAPI(ctx context.Context, method string, payload any, msgID 
 		return err
 	}
 
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/%s", c.token, method)
+	url := c.methodURL(method)
 
 	for range 3 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
@@ -126,7 +181,7 @@ func (c *Client) callAPI(ctx context.Context, method string, payload any, msgID 
 
 		resp, err := c.http.Do(req)
 		if err != nil {
-			return fmt.Errorf("telegram %s: %w", method, err)
+			return fmt.Errorf("telegram %s: %w", method, redact(err))
 		}
 
 		body, _ := io.ReadAll(resp.Body)

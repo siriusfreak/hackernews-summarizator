@@ -37,6 +37,29 @@ type Config struct {
 	DigestLocation  *time.Location
 	TelegraphToken  string
 	TelegraphAuthor string
+
+	// Podcast: a two-host audio episode rendered from each digest and posted
+	// as a reply to its channel announcement.
+	PodcastEnabled bool
+	TTSBaseURL     string
+	// TTSLanguage is the English language name Qwen3-TTS expects: it accepts
+	// "Russian" but answers 400 to "ru".
+	TTSLanguage string
+	// WhisperBaseURL enables the transcription check of every synthesized
+	// chunk; "" turns the check off (the podcast still renders).
+	WhisperBaseURL  string
+	WhisperModel    string
+	PodcastDir      string
+	PodcastVoices   [2]string // TTS voices: [0] host A (female), [1] host B (male)
+	PodcastHosts    [2]string // spoken host names, same order as PodcastVoices
+	PodcastShowName string
+	// PodcastLookback bounds which digests get a podcast, so switching the
+	// feature on does not back-fill the whole archive into the channel.
+	PodcastLookback time.Duration
+	// PodcastReasoningEffort applies to the podcast script writer only
+	// ("none" by default): with "low" the writer returned an empty answer
+	// 3 times in 65 calls, with "none" 0 in 110 and faster.
+	PodcastReasoningEffort string
 }
 
 // ParseHHMM parses a "HH:MM" clock time.
@@ -48,7 +71,46 @@ func ParseHHMM(s string) (hour, minute int, err error) {
 	return t.Hour(), t.Minute(), nil
 }
 
+// Load reads the configuration of the long-running service and requires every
+// secret it needs to run.
 func Load() (*Config, error) {
+	cfg, err := parse()
+	if err != nil {
+		return nil, err
+	}
+	if cfg.TavilyAPIKey == "" {
+		return nil, fmt.Errorf("TAVILY_API_KEY is required")
+	}
+	if cfg.NebiusAPIKey == "" {
+		return nil, fmt.Errorf("NEBIUS_API_KEY is required")
+	}
+	if cfg.TelegramToken == "" {
+		return nil, fmt.Errorf("TELEGRAM_TOKEN is required")
+	}
+	if cfg.TelegramChatID == "" {
+		return nil, fmt.Errorf("TELEGRAM_CHAT_ID is required")
+	}
+	return cfg, nil
+}
+
+// LoadForTools reads the same configuration for local tools such as
+// cmd/podcastdry, which call the model but never post to Telegram or search
+// the web: requiring TELEGRAM_* and TAVILY_API_KEY there would only force
+// people to paste production secrets into a dry run.
+func LoadForTools() (*Config, error) {
+	cfg, err := parse()
+	if err != nil {
+		return nil, err
+	}
+	if cfg.NebiusAPIKey == "" {
+		return nil, fmt.Errorf("NEBIUS_API_KEY is required")
+	}
+	return cfg, nil
+}
+
+// parse reads and validates every setting without enforcing which secrets
+// are present; that depends on the caller.
+func parse() (*Config, error) {
 	cfg := &Config{
 		TavilyAPIKey:    os.Getenv("TAVILY_API_KEY"),
 		NebiusAPIKey:    os.Getenv("NEBIUS_API_KEY"),
@@ -183,18 +245,96 @@ func Load() (*Config, error) {
 	}
 	cfg.DigestLocation = loc
 
-	if cfg.TavilyAPIKey == "" {
-		return nil, fmt.Errorf("TAVILY_API_KEY is required")
-	}
-	if cfg.NebiusAPIKey == "" {
-		return nil, fmt.Errorf("NEBIUS_API_KEY is required")
-	}
-	if cfg.TelegramToken == "" {
-		return nil, fmt.Errorf("TELEGRAM_TOKEN is required")
-	}
-	if cfg.TelegramChatID == "" {
-		return nil, fmt.Errorf("TELEGRAM_CHAT_ID is required")
+	if err := parsePodcast(cfg); err != nil {
+		return nil, err
 	}
 
 	return cfg, nil
+}
+
+func parsePodcast(cfg *Config) error {
+	if v := os.Getenv("PODCAST_ENABLED"); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid PODCAST_ENABLED %q: want true or false", v)
+		}
+		cfg.PodcastEnabled = enabled
+	}
+
+	cfg.TTSBaseURL = envOr("TTS_BASE_URL", "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1")
+
+	// The spoken language follows the article's language unless set, but the
+	// TTS server wants its own spelling of it.
+	cfg.TTSLanguage = ttsLanguage(envOr("TTS_LANGUAGE", cfg.SummaryLanguage))
+
+	cfg.WhisperBaseURL = os.Getenv("WHISPER_BASE_URL")
+	if _, ok := os.LookupEnv("WHISPER_BASE_URL"); !ok {
+		cfg.WhisperBaseURL = "http://whisper.whisper.svc.cluster.local:8000/v1"
+	}
+	cfg.WhisperModel = envOr("WHISPER_MODEL", "deepdml/faster-whisper-large-v3-turbo-ct2")
+
+	cfg.PodcastDir = envOr("PODCAST_DIR", "/data/podcasts")
+
+	var err error
+	if cfg.PodcastVoices, err = pair("PODCAST_VOICES", envOr("PODCAST_VOICES", "vivian,aiden")); err != nil {
+		return err
+	}
+	if cfg.PodcastHosts, err = pair("PODCAST_HOSTS", envOr("PODCAST_HOSTS", "Марина,Олег")); err != nil {
+		return err
+	}
+	cfg.PodcastShowName = envOr("PODCAST_SHOW_NAME", "Дайджест Хакер Ньюс")
+
+	cfg.PodcastLookback = 12 * time.Hour
+	if v := os.Getenv("PODCAST_LOOKBACK"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("invalid PODCAST_LOOKBACK %q: want a positive duration like 12h", v)
+		}
+		cfg.PodcastLookback = d
+	}
+
+	// Set to "" to omit the field, like REASONING_EFFORT.
+	cfg.PodcastReasoningEffort = os.Getenv("PODCAST_REASONING_EFFORT")
+	if _, ok := os.LookupEnv("PODCAST_REASONING_EFFORT"); !ok {
+		cfg.PodcastReasoningEffort = "none"
+	}
+	return nil
+}
+
+// envOr returns the trimmed value of key, or def when it is unset or blank.
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// pair parses "a,b" into exactly two non-empty, trimmed entries: the podcast
+// has exactly two hosts, and a silently missing one would only surface as a
+// TTS 400 in the middle of a render.
+func pair(name, raw string) ([2]string, error) {
+	parts := strings.Split(raw, ",")
+	if len(parts) != 2 {
+		return [2]string{}, fmt.Errorf("invalid %s %q: want exactly two comma-separated entries", name, raw)
+	}
+	var out [2]string
+	for i, p := range parts {
+		out[i] = strings.TrimSpace(p)
+		if out[i] == "" {
+			return [2]string{}, fmt.Errorf("invalid %s %q: entry %d is empty", name, raw, i+1)
+		}
+	}
+	return out, nil
+}
+
+// ttsLanguage maps the ways people write Russian to the one spelling the TTS
+// server accepts. Anything else passes through (trimmed: the server rejects
+// even a trailing space), since other languages have no alias to fix.
+func ttsLanguage(lang string) string {
+	lang = strings.TrimSpace(lang)
+	switch strings.ToLower(lang) {
+	case "ru", "rus", "russian", "ru-ru", "русский":
+		return "Russian"
+	}
+	return lang
 }

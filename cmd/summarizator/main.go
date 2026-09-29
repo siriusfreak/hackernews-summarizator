@@ -18,6 +18,8 @@ import (
 	"hackernews-summarizator/internal/fetcher/tavily"
 	"hackernews-summarizator/internal/model/openaicompat"
 	"hackernews-summarizator/internal/orchestrator"
+	"hackernews-summarizator/internal/podcast"
+	"hackernews-summarizator/internal/podcast/pipeline"
 	"hackernews-summarizator/internal/publisher/telegram"
 	"hackernews-summarizator/internal/source"
 	"hackernews-summarizator/internal/source/hn"
@@ -124,6 +126,47 @@ func runDigestLoop(ctx context.Context, gen *digest.Generator, st *postgres.Stor
 	}
 }
 
+// podcastShutdownWait bounds how long shutdown waits for the podcast worker to
+// hand its current job back; without the wait the job would stay claimed
+// until its lease runs out.
+const podcastShutdownWait = 20 * time.Second
+
+// startPodcast builds the podcast worker and runs it until ctx is done;
+// stopped closes when it has returned. It returns nils when the episode
+// directory cannot be created: the digest and the site must not depend on
+// the podcast.
+func startPodcast(ctx context.Context, cfg *config.Config, st *postgres.Store, judge adkmodel.LLM, pub *telegram.Client, logger *slog.Logger) (worker *podcast.Worker, stopped <-chan struct{}) {
+	if err := os.MkdirAll(cfg.PodcastDir, 0o755); err != nil {
+		logger.Error("podcast disabled: cannot create its directory", "dir", cfg.PodcastDir, "err", err)
+		return nil, nil
+	}
+	pl := pipeline.Build(cfg, judge, logger)
+	worker = podcast.NewWorker(podcast.WorkerConfig{
+		Dir:         cfg.PodcastDir,
+		SiteBaseURL: cfg.SiteBaseURL,
+		Show:        pl.Show,
+		Location:    cfg.DigestLocation,
+		Lookback:    cfg.PodcastLookback,
+	}, st, pl.Writer, pl.Renderer, pub, logger)
+
+	whisper := cfg.WhisperBaseURL
+	if whisper == "" {
+		whisper = "off"
+	}
+	logger.Info("podcast enabled", "dir", cfg.PodcastDir, "show", cfg.PodcastShowName,
+		"hosts", cfg.PodcastHosts, "voices", cfg.PodcastVoices, "tts", cfg.TTSBaseURL, "tts_language", cfg.TTSLanguage,
+		"whisper", whisper, "whisper_model", cfg.WhisperModel, "writer_model", cfg.NebiusModel,
+		"writer_fallback", cfg.FallbackModel, "writer_effort", cfg.PodcastReasoningEffort, "judge", cfg.JudgeModel,
+		"lookback", cfg.PodcastLookback)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(ctx)
+	}()
+	return worker, done
+}
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -177,18 +220,44 @@ func main() {
 
 	orch := orchestrator.New(sources, tavilyClient, summarizer, publisher, st, cfg.TopN, logger)
 
+	var podcastWorker *podcast.Worker
+	if cfg.PodcastEnabled {
+		var stopped <-chan struct{}
+		podcastWorker, stopped = startPodcast(ctx, cfg, st, judge, publisher, logger)
+		if stopped != nil {
+			// Runs before the store closes (defers are LIFO): the worker
+			// hands its current job back on the way out.
+			defer func() {
+				select {
+				case <-stopped:
+				case <-time.After(podcastShutdownWait):
+					logger.Warn("podcast worker did not stop in time")
+				}
+			}()
+		}
+	} else {
+		logger.Info("podcast disabled")
+	}
+
 	if cfg.DigestEnabled {
 		// The digest wants long prose, not deliberation: low reasoning effort
 		// keeps the token budget for the article and cuts latency several-fold.
 		gen := digest.New(llm, judge, tavilyClient, st, publisher, cfg.SummaryLanguage, cfg.SiteBaseURL, cfg.TelegramIVRHash, logger)
+		if podcastWorker != nil {
+			// Start the episode right after the announcement instead of at
+			// the next poll.
+			gen.OnPublished(podcastWorker.Notify)
+		}
 		go runDigestLoop(ctx, gen, st, cfg, logger)
 		logger.Info("digest scheduled", "at", cfg.DigestTimes, "tz", cfg.DigestLocation.String())
 	}
 
-	// Web UI + API. The channel posts are teasers that link here.
+	// Web UI + API. The channel posts are teasers that link here. PodcastDir
+	// is passed even with the podcast off, so episodes that already exist stay
+	// playable if the feature is switched off later.
 	websrv := &http.Server{
 		Addr:              cfg.WebListenAddr,
-		Handler:           web.NewServer(st, web.Assets(), cfg.SiteBaseURL, logger).Handler(),
+		Handler:           web.NewServer(st, web.Assets(), cfg.SiteBaseURL, cfg.PodcastDir, logger).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

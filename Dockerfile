@@ -20,7 +20,9 @@ RUN CGO_ENABLED=0 go build -o /summarizator ./cmd/summarizator
 
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates tzdata
+# ffmpeg encodes the podcast (loudnorm + libmp3lame; Alpine 3.20 ships
+# ffmpeg 6.1 with both).
+RUN apk add --no-cache ca-certificates tzdata ffmpeg
 COPY --from=builder /summarizator /usr/local/bin/summarizator
 
 EXPOSE 8080

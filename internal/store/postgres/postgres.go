@@ -105,8 +105,48 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	); err != nil {
 		return err
 	}
-	_, err := pool.Exec(ctx,
+	if _, err := pool.Exec(ctx,
 		`CREATE INDEX IF NOT EXISTS processed_stories_tags_idx ON processed_stories USING GIN (tags)`,
+	); err != nil {
+		return err
+	}
+
+	// The podcast is posted as a reply to the digest's channel announcement,
+	// so the announcement's message id must outlive the digest run. NULL =
+	// unknown (older digests, or the announcement failed).
+	if _, err := pool.Exec(ctx,
+		`ALTER TABLE digests ADD COLUMN IF NOT EXISTS announce_message_id BIGINT`,
+	); err != nil {
+		return err
+	}
+
+	// One row per digest: the podcast worker's state machine. The worker is
+	// a queue over this table, so the retry schedule (next_attempt_at) lives
+	// here and survives restarts.
+	if _, err := pool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS podcasts (
+			digest_id       BIGINT PRIMARY KEY REFERENCES digests(id) ON DELETE CASCADE,
+			status          TEXT NOT NULL DEFAULT 'pending',
+			attempts        INTEGER NOT NULL DEFAULT 0,
+			last_error      TEXT NOT NULL DEFAULT '',
+			file_name       TEXT NOT NULL DEFAULT '',
+			duration_sec    INTEGER NOT NULL DEFAULT 0,
+			size_bytes      BIGINT NOT NULL DEFAULT 0,
+			script          TEXT NOT NULL DEFAULT '',
+			tg_message_id   BIGINT,
+			next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)
+	`); err != nil {
+		return err
+	}
+
+	// The podcast queue scans digests by a published_at lookback window every
+	// couple of minutes; the podcasts side is reached through its primary key.
+	// LastDigestAt and the archive's ORDER BY benefit from the same index.
+	_, err := pool.Exec(ctx,
+		`CREATE INDEX IF NOT EXISTS digests_published_at_idx ON digests (published_at)`,
 	)
 	return err
 }
@@ -163,18 +203,40 @@ func (s *Store) RecentSummaries(ctx context.Context, since, until time.Time, lim
 
 // SaveDigest records a published digest: it both tells us whether a scheduled
 // run already happened (the process may restart between runs) and stores the
-// article the site serves.
-func (s *Store) SaveDigest(ctx context.Context, d domain.Digest) error {
+// article the site serves. It returns the new row's id.
+func (s *Store) SaveDigest(ctx context.Context, d domain.Digest) (int64, error) {
 	sources, err := json.Marshal(d.Sources)
 	if err != nil {
-		return fmt.Errorf("marshal sources: %w", err)
+		return 0, fmt.Errorf("marshal sources: %w", err)
 	}
-	_, err = s.pool.Exec(ctx,
+	var id int64
+	err = s.pool.QueryRow(ctx,
 		`INSERT INTO digests (period_start, period_end, title, url, slug, article, sources)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		 RETURNING id`,
 		d.PeriodStart, d.PeriodEnd, d.Title, d.URL, d.Slug, d.Article, sources,
+	).Scan(&id)
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// SetDigestAnnouncement records the channel post that announced the digest.
+// A zero messageID is stored as NULL ("unknown"), matching the domain's
+// convention, so the podcast queue's grace rule treats both the same.
+func (s *Store) SetDigestAnnouncement(ctx context.Context, digestID, messageID int64) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE digests SET announce_message_id = NULLIF($2::bigint, 0) WHERE id = $1`,
+		digestID, messageID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("digest %d not found", digestID)
+	}
+	return nil
 }
 
 // SlugTaken reports whether a digest slug is already in use, so a second digest
@@ -187,7 +249,7 @@ func (s *Store) SlugTaken(ctx context.Context, slug string) (bool, error) {
 
 // --- Queries backing the web UI ---
 
-const digestCols = `id, slug, title, article, url, sources, period_start, period_end, published_at`
+const digestCols = `id, slug, title, article, url, sources, period_start, period_end, published_at, announce_message_id`
 
 func scanDigest(row interface {
 	Scan(dest ...any) error
@@ -195,12 +257,16 @@ func scanDigest(row interface {
 	var d domain.Digest
 	var slug *string
 	var raw []byte
+	var announce *int64
 	if err := row.Scan(&d.ID, &slug, &d.Title, &d.Article, &d.URL, &raw,
-		&d.PeriodStart, &d.PeriodEnd, &d.PublishedAt); err != nil {
+		&d.PeriodStart, &d.PeriodEnd, &d.PublishedAt, &announce); err != nil {
 		return domain.Digest{}, err
 	}
 	if slug != nil {
 		d.Slug = *slug
+	}
+	if announce != nil {
+		d.AnnounceMessageID = *announce
 	}
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &d.Sources)

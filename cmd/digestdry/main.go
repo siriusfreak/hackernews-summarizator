@@ -43,11 +43,20 @@ type dryStore struct {
 	logger *slog.Logger
 }
 
-func (d dryStore) SaveDigest(ctx context.Context, dg domain.Digest) error {
+// SaveDigest returns id 0: nothing was stored, so there is no row for later
+// steps to point at.
+func (d dryStore) SaveDigest(ctx context.Context, dg domain.Digest) (int64, error) {
 	d.logger.Info("DRY RUN: not recording digest", "title", dg.Title, "url", dg.URL,
 		"words", len(strings.Fields(dg.Article)), "sources", len(dg.Sources))
 	// Print the article so a dry run can be read end to end.
 	fmt.Fprintln(os.Stdout, "\n----- DIGEST ARTICLE -----\n"+dg.Article+"\n----- END -----")
+	return 0, nil
+}
+
+// SetDigestAnnouncement shadows the embedded store's version, which writes to
+// the database: a dry run records nothing.
+func (d dryStore) SetDigestAnnouncement(ctx context.Context, digestID, messageID int64) error {
+	d.logger.Info("DRY RUN: not recording announcement", "digest_id", digestID, "message_id", messageID)
 	return nil
 }
 

@@ -1,0 +1,288 @@
+package config
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// configKeys is every variable the parser reads, so each test starts from a
+// clean environment regardless of what the developer's shell exports.
+var configKeys = []string{
+	"TAVILY_API_KEY", "NEBIUS_API_KEY", "NEBIUS_MODEL", "JUDGE_MODEL", "FALLBACK_MODEL",
+	"NEBIUS_BASE_URL", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "DATABASE_URL", "SUMMARY_LANGUAGE",
+	"FETCH_INTERVAL", "TOP_N", "MAX_TOOL_CALLS", "TELEGRAPH_TOKEN", "TELEGRAPH_AUTHOR",
+	"SITE_BASE_URL", "TELEGRAM_IV_RHASH", "WEB_LISTEN_ADDR", "DIGEST_ENABLED", "REASONING_EFFORT",
+	"MODEL_MAX_TOKENS", "DIGEST_AT", "DIGEST_TZ",
+	"PODCAST_ENABLED", "TTS_BASE_URL", "TTS_LANGUAGE", "WHISPER_BASE_URL", "WHISPER_MODEL",
+	"PODCAST_DIR", "PODCAST_VOICES", "PODCAST_HOSTS", "PODCAST_SHOW_NAME", "PODCAST_LOOKBACK",
+	"PODCAST_REASONING_EFFORT",
+}
+
+// setEnv clears every config variable, then sets env. t.Setenv records the
+// original values, so the process environment is restored after the test.
+func setEnv(t *testing.T, env map[string]string) {
+	t.Helper()
+	for _, k := range configKeys {
+		t.Setenv(k, "") // registers restore
+		os.Unsetenv(k)
+	}
+	for k, v := range env {
+		t.Setenv(k, v)
+	}
+}
+
+var serviceSecrets = map[string]string{
+	"TAVILY_API_KEY":   "tvly",
+	"NEBIUS_API_KEY":   "neb",
+	"TELEGRAM_TOKEN":   "tok",
+	"TELEGRAM_CHAT_ID": "-100",
+}
+
+func with(base map[string]string, extra map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+func TestPodcastDefaults(t *testing.T) {
+	setEnv(t, serviceSecrets)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := podcastSettings{
+		Enabled:     false,
+		TTSBaseURL:  "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1",
+		TTSLanguage: "Russian",
+		WhisperURL:  "http://whisper.whisper.svc.cluster.local:8000/v1",
+		WhisperMod:  "deepdml/faster-whisper-large-v3-turbo-ct2",
+		Dir:         "/data/podcasts",
+		Voices:      [2]string{"vivian", "aiden"},
+		Hosts:       [2]string{"Марина", "Олег"},
+		Show:        "Дайджест Хакер Ньюс",
+		Lookback:    12 * time.Hour,
+		Effort:      "none",
+	}
+	if got := podcastPart(cfg); got != want {
+		t.Errorf("podcast defaults:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+// podcastSettings is the podcast part of Config in a form that compares with ==.
+type podcastSettings struct {
+	Enabled                                         bool
+	TTSBaseURL, TTSLanguage, WhisperURL, WhisperMod string
+	Dir                                             string
+	Voices, Hosts                                   [2]string
+	Show                                            string
+	Lookback                                        time.Duration
+	Effort                                          string
+}
+
+func podcastPart(c *Config) podcastSettings {
+	return podcastSettings{
+		c.PodcastEnabled, c.TTSBaseURL, c.TTSLanguage, c.WhisperBaseURL, c.WhisperModel,
+		c.PodcastDir, c.PodcastVoices, c.PodcastHosts, c.PodcastShowName, c.PodcastLookback,
+		c.PodcastReasoningEffort,
+	}
+}
+
+func TestPodcastParsing(t *testing.T) {
+	cases := []struct {
+		name  string
+		env   map[string]string
+		check func(t *testing.T, c *Config)
+	}{
+		{
+			name: "all overridden",
+			env: map[string]string{
+				"PODCAST_ENABLED": "true", "TTS_BASE_URL": "https://tts.example/v1", "TTS_LANGUAGE": "English",
+				"WHISPER_BASE_URL": "https://whisper.example/v1", "WHISPER_MODEL": "m",
+				"PODCAST_DIR": "/tmp/p", "PODCAST_VOICES": " sohee , ryan ", "PODCAST_HOSTS": "Анна, Борис",
+				"PODCAST_SHOW_NAME": "Шоу", "PODCAST_LOOKBACK": "36h", "PODCAST_REASONING_EFFORT": "low",
+			},
+			check: func(t *testing.T, c *Config) {
+				want := podcastSettings{true, "https://tts.example/v1", "English", "https://whisper.example/v1", "m",
+					"/tmp/p", [2]string{"sohee", "ryan"}, [2]string{"Анна", "Борис"}, "Шоу", 36 * time.Hour, "low"}
+				if got := podcastPart(c); got != want {
+					t.Errorf("got %+v\nwant %+v", got, want)
+				}
+			},
+		},
+		{
+			name:  "enabled accepts 1",
+			env:   map[string]string{"PODCAST_ENABLED": "1"},
+			check: func(t *testing.T, c *Config) { expect(t, c.PodcastEnabled, true) },
+		},
+		{
+			name:  "enabled false",
+			env:   map[string]string{"PODCAST_ENABLED": "false"},
+			check: func(t *testing.T, c *Config) { expect(t, c.PodcastEnabled, false) },
+		},
+		{
+			name:  "empty WHISPER_BASE_URL disables QA",
+			env:   map[string]string{"WHISPER_BASE_URL": ""},
+			check: func(t *testing.T, c *Config) { expect(t, c.WhisperBaseURL, "") },
+		},
+		{
+			name:  "empty PODCAST_REASONING_EFFORT omits the field",
+			env:   map[string]string{"PODCAST_REASONING_EFFORT": ""},
+			check: func(t *testing.T, c *Config) { expect(t, c.PodcastReasoningEffort, "") },
+		},
+		{
+			name:  "TTS language follows SUMMARY_LANGUAGE",
+			env:   map[string]string{"SUMMARY_LANGUAGE": "English"},
+			check: func(t *testing.T, c *Config) { expect(t, c.TTSLanguage, "English") },
+		},
+		{
+			name:  "Russian alias in SUMMARY_LANGUAGE is mapped",
+			env:   map[string]string{"SUMMARY_LANGUAGE": "ru"},
+			check: func(t *testing.T, c *Config) { expect(t, c.TTSLanguage, "Russian") },
+		},
+		{
+			name:  "TTS_LANGUAGE ru is mapped and trimmed",
+			env:   map[string]string{"TTS_LANGUAGE": " ru "},
+			check: func(t *testing.T, c *Config) { expect(t, c.TTSLanguage, "Russian") },
+		},
+		{
+			name:  "TTS_LANGUAGE Русский is mapped",
+			env:   map[string]string{"TTS_LANGUAGE": "Русский"},
+			check: func(t *testing.T, c *Config) { expect(t, c.TTSLanguage, "Russian") },
+		},
+		{
+			name:  "TTS_LANGUAGE wins over SUMMARY_LANGUAGE",
+			env:   map[string]string{"SUMMARY_LANGUAGE": "Russian", "TTS_LANGUAGE": "Auto"},
+			check: func(t *testing.T, c *Config) { expect(t, c.TTSLanguage, "Auto") },
+		},
+		{
+			name:  "blank show name falls back to the default",
+			env:   map[string]string{"PODCAST_SHOW_NAME": "   "},
+			check: func(t *testing.T, c *Config) { expect(t, c.PodcastShowName, "Дайджест Хакер Ньюс") },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnv(t, with(serviceSecrets, tc.env))
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			tc.check(t, cfg)
+		})
+	}
+}
+
+func TestPodcastParsingErrors(t *testing.T) {
+	cases := []struct {
+		env     map[string]string
+		wantErr string
+	}{
+		{map[string]string{"PODCAST_VOICES": "vivian"}, "PODCAST_VOICES"},
+		{map[string]string{"PODCAST_VOICES": "vivian,aiden,ryan"}, "PODCAST_VOICES"},
+		{map[string]string{"PODCAST_VOICES": "vivian, "}, "PODCAST_VOICES"},
+		{map[string]string{"PODCAST_HOSTS": "Марина"}, "PODCAST_HOSTS"},
+		{map[string]string{"PODCAST_HOSTS": ",Олег"}, "PODCAST_HOSTS"},
+		{map[string]string{"PODCAST_LOOKBACK": "twelve hours"}, "PODCAST_LOOKBACK"},
+		{map[string]string{"PODCAST_LOOKBACK": "0s"}, "PODCAST_LOOKBACK"},
+		{map[string]string{"PODCAST_LOOKBACK": "-1h"}, "PODCAST_LOOKBACK"},
+		{map[string]string{"PODCAST_ENABLED": "yes please"}, "PODCAST_ENABLED"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.wantErr+"="+firstValue(tc.env), func(t *testing.T) {
+			setEnv(t, with(serviceSecrets, tc.env))
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Load error = %v, want one mentioning %s", err, tc.wantErr)
+			}
+			// Tools parse the same settings, so they reject the same mistakes.
+			_, err = LoadForTools()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("LoadForTools error = %v, want one mentioning %s", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Load keeps its exact requirements; LoadForTools needs only the model key.
+func TestLoadRequirements(t *testing.T) {
+	cases := []struct {
+		name     string
+		env      map[string]string
+		loadErr  string // "" = success
+		toolsErr string
+	}{
+		{"all secrets", serviceSecrets, "", ""},
+		{"nothing set", nil, "TAVILY_API_KEY is required", "NEBIUS_API_KEY is required"},
+		{"only nebius", map[string]string{"NEBIUS_API_KEY": "neb"}, "TAVILY_API_KEY is required", ""},
+		{"no telegram token", with(serviceSecrets, map[string]string{"TELEGRAM_TOKEN": ""}), "TELEGRAM_TOKEN is required", ""},
+		{"no chat id", with(serviceSecrets, map[string]string{"TELEGRAM_CHAT_ID": ""}), "TELEGRAM_CHAT_ID is required", ""},
+		{"no nebius", with(serviceSecrets, map[string]string{"NEBIUS_API_KEY": ""}), "NEBIUS_API_KEY is required", "NEBIUS_API_KEY is required"},
+		{"parse errors come before missing secrets", map[string]string{"TOP_N": "x"}, "invalid TOP_N", "invalid TOP_N"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnv(t, tc.env)
+			for _, run := range []struct {
+				name    string
+				load    func() (*Config, error)
+				wantErr string
+			}{{"Load", Load, tc.loadErr}, {"LoadForTools", LoadForTools, tc.toolsErr}} {
+				cfg, err := run.load()
+				switch {
+				case run.wantErr == "" && err != nil:
+					t.Errorf("%s: unexpected error %v", run.name, err)
+				case run.wantErr != "" && (err == nil || !strings.Contains(err.Error(), run.wantErr)):
+					t.Errorf("%s: error = %v, want %q", run.name, err, run.wantErr)
+				case run.wantErr == "" && cfg == nil:
+					t.Errorf("%s: nil config", run.name)
+				}
+			}
+		})
+	}
+}
+
+// The refactor must not move any pre-existing default.
+func TestLoadExistingDefaults(t *testing.T) {
+	setEnv(t, serviceSecrets)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, c.SummaryLanguage, "Russian")
+	expect(t, c.NebiusModel, "deepseek-ai/DeepSeek-V4-Flash-0731")
+	expect(t, c.JudgeModel, "MiniMaxAI/MiniMax-M3")
+	expect(t, c.FallbackModel, "zai-org/GLM-5.3")
+	expect(t, c.NebiusBaseURL, "https://api.studio.nebius.com/v1")
+	expect(t, c.FetchInterval, time.Hour)
+	expect(t, c.TopN, 10)
+	expect(t, c.MaxToolCalls, 12)
+	expect(t, c.ReasoningEffort, "low")
+	expect(t, c.ModelMaxTokens, 16000)
+	expect(t, c.DigestEnabled, true)
+	expect(t, strings.Join(c.DigestTimes, ","), "06:00,20:00")
+	expect(t, c.DigestLocation.String(), "Europe/Berlin")
+	expect(t, c.SiteBaseURL, "https://digest.siriusfrk.ru")
+	expect(t, c.WebListenAddr, ":8080")
+	expect(t, c.TelegraphAuthor, "HN Digest")
+}
+
+func expect[T comparable](t *testing.T, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func firstValue(m map[string]string) string {
+	for _, v := range m {
+		return v
+	}
+	return ""
+}

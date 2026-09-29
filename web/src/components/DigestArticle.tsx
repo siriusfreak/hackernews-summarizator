@@ -2,8 +2,9 @@ import { safeExternalUrl } from '../lib/links';
 import type { Digest } from '../api';
 import { formatDateTime, formatPeriod, machineDate } from '../lib/format';
 import { PlainText } from './PlainText';
+import { PodcastPlayer } from './PodcastPlayer';
 
-/** Тело дайджеста: дата, период, текст и список источников. */
+/** Тело дайджеста: дата, период, подкаст, текст и список источников. */
 export function DigestArticle({ digest }: { digest: Digest }) {
   return (
     <>
@@ -20,6 +21,8 @@ export function DigestArticle({ digest }: { digest: Digest }) {
           </>
         )}
       </p>
+
+      {digest.podcast && <PodcastPlayer podcast={digest.podcast} />}
 
       <PlainText text={digest.article} />
 
