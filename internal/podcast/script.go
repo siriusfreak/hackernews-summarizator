@@ -1,9 +1,10 @@
 // Package podcast turns a stored digest into a two-host audio episode.
 //
 // The script half (script.go, writer.go and their neighbours) rewrites the
-// article as a dialogue written for the ear: one LLM call per part of the
-// article, a separate judge model that flags invented specifics, targeted
-// rewrites of the flagged lines and a deterministic cleanup. Every speech rule
+// article as a dialogue written for the ear: a per-episode glossary that fixes
+// one spoken form for every Latin name, one LLM call per part of the article,
+// a separate judge model that flags invented specifics, targeted rewrites of
+// the flagged lines and a deterministic cleanup. Every speech rule
 // in it was measured on the in-cluster TTS: digits, Latin names, abbreviations
 // and markup are what the synthesizer misreads, so the script must not carry
 // them.

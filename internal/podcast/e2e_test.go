@@ -154,8 +154,8 @@ func TestE2EWorker(t *testing.T) {
 
 	statuses := rec.statusList()
 	t.Logf("saved statuses: %v (published after %v)", statuses, elapsed.Round(time.Second))
-	if !slices.Equal(statuses, []string{"pending", "rendered", "published"}) {
-		t.Errorf("transitions %v, want pending → rendered → published", statuses)
+	if !slices.Equal(statuses, []string{"claim pending", "rendered", "published"}) {
+		t.Errorf("transitions %v, want claim → rendered → published", statuses)
 	}
 	name := "hn-digest-2026-09-29-2.mp3"
 	file, err := os.ReadFile(filepath.Join(dir, name))
@@ -268,8 +268,9 @@ func e2eDatabase(t *testing.T, serverURL string) string {
 	return u.String()
 }
 
-// e2eWriter builds the production writer (effort "none") and judge when a
-// key is available; with PODCAST_E2E_SCRIPT it is never called.
+// e2eWriter builds the production writer (primary on effort "none", its
+// fallback on "low", as pipeline.WriterLLM does) and judge when a key is
+// available; with PODCAST_E2E_SCRIPT it is never called.
 func e2eWriter(t *testing.T, show Show, logger *slog.Logger) *Writer {
 	key := os.Getenv("NEBIUS_API_KEY")
 	if key == "" {
@@ -280,26 +281,40 @@ func e2eWriter(t *testing.T, show Show, logger *slog.Logger) *Writer {
 	}
 	base := scriptLiveEnv("NEBIUS_BASE_URL", "https://api.tokenfactory.nebius.com/v1")
 	fallback := scriptLiveEnv("FALLBACK_MODEL", "zai-org/GLM-5.3")
+	opts := func(effort string) []openaicompat.Option {
+		return []openaicompat.Option{openaicompat.WithReasoningEffort(effort), openaicompat.WithMaxTokens(openaicompat.DefaultMaxTokens)}
+	}
 	build := func(id, effort string) adkmodel.LLM {
-		opts := []openaicompat.Option{openaicompat.WithReasoningEffort(effort), openaicompat.WithMaxTokens(openaicompat.DefaultMaxTokens)}
-		return openaicompat.NewFallback(openaicompat.New(key, id, base, opts...), openaicompat.New(key, fallback, base, opts...), logger)
+		return openaicompat.NewFallback(openaicompat.New(key, id, base, opts(effort)...),
+			openaicompat.New(key, fallback, base, opts("low")...), logger)
 	}
 	return NewWriter(build(scriptLiveEnv("NEBIUS_MODEL", "deepseek-ai/DeepSeek-V4-Flash-0731"), "none"),
 		build(scriptLiveEnv("JUDGE_MODEL", "MiniMaxAI/MiniMax-M3"), "low"), show, "Russian", logger)
 }
 
-// e2eStore records the status of every save the worker makes.
+// e2eStore records every claim ("claim <status>") and the status of every
+// save the worker makes.
 type e2eStore struct {
 	*postgres.Store
 	mu       sync.Mutex
 	statuses []string
 }
 
-func (s *e2eStore) SavePodcast(ctx context.Context, p domain.Podcast, next time.Time) error {
+func (s *e2eStore) ClaimPodcast(ctx context.Context, digestID int64, lease time.Duration) (domain.Podcast, bool, error) {
+	p, ok, err := s.Store.ClaimPodcast(ctx, digestID, lease)
+	if ok {
+		s.mu.Lock()
+		s.statuses = append(s.statuses, "claim "+p.Status)
+		s.mu.Unlock()
+	}
+	return p, ok, err
+}
+
+func (s *e2eStore) SavePodcast(ctx context.Context, p domain.Podcast, retryIn time.Duration) error {
 	s.mu.Lock()
 	s.statuses = append(s.statuses, p.Status)
 	s.mu.Unlock()
-	return s.Store.SavePodcast(ctx, p, next)
+	return s.Store.SavePodcast(ctx, p, retryIn)
 }
 
 func (s *e2eStore) statusList() []string {

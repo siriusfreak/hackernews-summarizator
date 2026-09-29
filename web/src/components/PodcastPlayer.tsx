@@ -14,8 +14,15 @@ export function PodcastPlayer({ podcast }: { podcast: DigestPodcast }) {
     <section className="podcast" aria-label="Подкаст">
       <div className="podcast__head">
         <p className="podcast__title">
+          {/* Пробел стоит в тексте, а не только отступом из CSS. Без него
+              скринридер, копирование и режим чтения получают «Подкаст14 мин». */}
           Подкаст
-          {duration && <span className="podcast__duration">{duration}</span>}
+          {duration && (
+            <>
+              {' '}
+              <span className="podcast__duration">{duration}</span>
+            </>
+          )}
         </p>
         <a className="podcast__download" href={podcast.url} download>
           Скачать mp3

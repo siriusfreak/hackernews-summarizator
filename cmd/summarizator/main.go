@@ -156,7 +156,8 @@ func startPodcast(ctx context.Context, cfg *config.Config, st *postgres.Store, j
 	logger.Info("podcast enabled", "dir", cfg.PodcastDir, "show", cfg.PodcastShowName,
 		"hosts", cfg.PodcastHosts, "voices", cfg.PodcastVoices, "tts", cfg.TTSBaseURL, "tts_language", cfg.TTSLanguage,
 		"whisper", whisper, "whisper_model", cfg.WhisperModel, "writer_model", cfg.NebiusModel,
-		"writer_fallback", cfg.FallbackModel, "writer_effort", cfg.PodcastReasoningEffort, "judge", cfg.JudgeModel,
+		"writer_effort", cfg.PodcastReasoningEffort, "writer_fallback", cfg.FallbackModel,
+		"writer_fallback_effort", cfg.ReasoningEffort, "judge", cfg.JudgeModel,
 		"lookback", cfg.PodcastLookback)
 
 	done := make(chan struct{})

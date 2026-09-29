@@ -71,3 +71,30 @@ func TestWriterEpisodeLabelDefaultsToBerlin(t *testing.T) {
 		t.Errorf("UTC: got %q", got)
 	}
 }
+
+func TestFarewellFollowsTheSchedule(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Skip("no tzdata:", err)
+	}
+	// DIGEST_AT 06:00 and 20:00 in Berlin.
+	morning := time.Date(2026, 9, 29, 4, 5, 0, 0, time.UTC)
+	evening := time.Date(2026, 9, 29, 18, 8, 40, 0, time.UTC)
+	if got := DailyFraming.Farewell(morning, berlin); got != "до вечера" {
+		t.Errorf("morning: %q", got)
+	}
+	if got := DailyFraming.Farewell(evening, berlin); got != "до завтрашнего утра" {
+		t.Errorf("evening: %q", got)
+	}
+	if got := (Framing{}).Farewell(evening, berlin); got != neutralFarewell {
+		t.Errorf("no farewell set: %q", got)
+	}
+	for _, f := range []string{DailyFraming.MorningFarewell, DailyFraming.EveningFarewell, neutralFarewell} {
+		if v := hardViolations("Пока, Олег, " + f + "."); len(v) > 0 {
+			t.Errorf("%q fails %v", f, v)
+		}
+		if got, _ := fixSignoffCadence("Спасибо, что слушали, и "+f+".", f); got != "Спасибо, что слушали, и "+f+"." {
+			t.Errorf("the farewell itself was rewritten: %q", got)
+		}
+	}
+}

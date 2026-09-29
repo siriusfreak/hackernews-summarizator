@@ -22,7 +22,7 @@ var promptFiles embed.FS
 var scriptPrompts = mustLoadPrompts()
 
 type promptSet struct {
-	header, opening, section, closing, rules, judge, fix string
+	header, opening, section, closing, rules, judge, fix, glossary string
 	// speechRules is the ПРАВИЛА block of rules.txt, reused in the fix prompt
 	// so a rewritten line obeys the same measured TTS rules as the original.
 	speechRules string
@@ -60,6 +60,7 @@ func loadPrompts() (promptSet, error) {
 	for name, dst := range map[string]*string{
 		"header.txt": &p.header, "opening.txt": &p.opening, "section.txt": &p.section,
 		"closing.txt": &p.closing, "rules.txt": &p.rules, "judge.txt": &p.judge, "fix.txt": &p.fix,
+		"glossary.txt": &p.glossary,
 	} {
 		s, err := read(name)
 		if err != nil {

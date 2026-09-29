@@ -57,19 +57,29 @@ func ShowFrom(cfg *config.Config) podcast.Show {
 }
 
 // WriterLLM builds the script writer's model: the digest's model with the
-// same fallback, but reasoning effort PODCAST_REASONING_EFFORT ("none"). With
-// "low" the writer burned the whole budget on hidden reasoning and answered
-// nothing in 3 of 65 calls (0 of 110 with "none") and was ~3× slower. Its own
-// instances, so the digest keeps its effort.
+// same fallback, as instances of its own so the digest keeps its effort.
+//
+// Only the primary gets PODCAST_REASONING_EFFORT ("none"): on DeepSeek-V4-Flash
+// "low" burned the whole budget on hidden reasoning and answered nothing in 3
+// of 65 calls (0 of 110 with "none") and was ~3× slower.
+//
+// The fallback keeps REASONING_EFFORT ("low"), as it does for the digest and
+// the judge. GLM-5.3 accepts "none" with HTTP 200 and then writes its English
+// chain of thought and draft dialogues into the answer, closed by a lone
+// </think> or, on writer-sized prompts, cut off by the token cap before it.
+// With the primary forced to 404 every segment came back at 35k-49k runes and
+// the script still "succeeded": 92 turns, 145,691 runes (~193 min). The same
+// run on "low" (TestLiveWriterFallback): every segment on the first attempt in
+// 2-7 s, 96 turns, 13,550 runes (~18 min), 0.26% Latin, no residual gate hits.
 func WriterLLM(cfg *config.Config, logger *slog.Logger) adkmodel.LLM {
-	opts := []openaicompat.Option{
+	primary := openaicompat.New(cfg.NebiusAPIKey, cfg.NebiusModel, cfg.NebiusBaseURL,
 		openaicompat.WithReasoningEffort(cfg.PodcastReasoningEffort),
-		openaicompat.WithMaxTokens(cfg.ModelMaxTokens),
-	}
-	primary := openaicompat.New(cfg.NebiusAPIKey, cfg.NebiusModel, cfg.NebiusBaseURL, opts...)
+		openaicompat.WithMaxTokens(cfg.ModelMaxTokens))
 	if cfg.FallbackModel == "" {
 		return primary
 	}
 	return openaicompat.NewFallback(primary,
-		openaicompat.New(cfg.NebiusAPIKey, cfg.FallbackModel, cfg.NebiusBaseURL, opts...), logger)
+		openaicompat.New(cfg.NebiusAPIKey, cfg.FallbackModel, cfg.NebiusBaseURL,
+			openaicompat.WithReasoningEffort(cfg.ReasoningEffort),
+			openaicompat.WithMaxTokens(cfg.ModelMaxTokens)), logger)
 }

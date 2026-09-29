@@ -397,8 +397,11 @@ img {
   line-height: 1.3;
 }
 
+/* Отступ добавляется к настоящему пробелу перед span (он нужен скринридерам).
+   Пробел заголовка в Chrome/macOS шириной 3,85px, итого 9,85px против
+   прежних 10px. */
 .podcast__duration {
-  margin-left: 10px;
+  margin-left: 6px;
   color: var(--text-muted);
   font-size: 0.88rem;
   font-weight: 400;

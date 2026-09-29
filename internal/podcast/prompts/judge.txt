@@ -5,6 +5,7 @@ The episode and the review are dated {{EPISODE_DATE}}; check relative dates («�
 The script is written for a speech synthesizer, so:
 - numbers are spelled out in Russian words («сорок два миллиарда долларов», «в две тысячи двадцать шестом году», «около трёхсот двадцати тысяч фунтов» for £320 786);
 - names are in Cyrillic transcription («Опен Эй Ай» is OpenAI, «Антропик» is Anthropic, «И Эф Эф» is EFF), and English terms may be translated.
+- a multiplier or a decimal may be said in words: «в двадцать раз больше», «двадцатикратный» or «двадцать икс» for 20x, «восемь и семь десятых миллиарда» for 8,7 млрд.
 Treat these as equal to the digits, Latin names and English terms of the source. Rounding a source figure («около», «почти», «больше») and converting units (0.857 → «примерно восемьдесят шесть процентов») are fine.
 
 Report a line ONLY when it states, as fact, a checkable specific that the source does not support:

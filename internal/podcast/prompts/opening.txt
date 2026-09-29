@@ -2,6 +2,7 @@
 
 SOURCE — INTRO OF THE REVIEW (the only facts you may use here):
 {{INTRO_TEXT}}
+{{NAMES}}
 
 THE EPISODE
 - Episode: {{EPISODE_LABEL}}.

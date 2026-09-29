@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -46,42 +47,88 @@ type seenRequest struct {
 	ReasoningEffort string `json:"reasoning_effort"`
 }
 
-func TestWriterLLMUsesThePodcastEffortAndTheFallback(t *testing.T) {
+// fakeLLM answers every chat completion with one line, except for the models
+// in missing, which get the 404 a model dropped from the catalogue gets. It
+// records every request it sees.
+func fakeLLM(t *testing.T, missing ...string) (url string, seen func() []seenRequest) {
+	t.Helper()
 	var mu sync.Mutex
-	var seen []seenRequest
+	var reqs []seenRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req seenRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		mu.Lock()
-		seen = append(seen, req)
+		reqs = append(reqs, req)
 		mu.Unlock()
-		if req.Model == "writer-model" {
+		if slices.Contains(missing, req.Model) {
 			http.Error(w, `{"error":{"message":"model not found"}}`, http.StatusNotFound)
 			return
 		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"A: Привет."},"finish_reason":"stop"}]}`))
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []seenRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(reqs)
+	}
+}
 
-	llm := WriterLLM(testConfig(srv.URL), quiet())
+func generate(llm adkmodel.LLM) (string, error) {
 	req := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("напиши", genai.RoleUser)}}
 	var text string
 	for resp, err := range llm.GenerateContent(context.Background(), req, false) {
 		if err != nil {
-			t.Fatal(err)
+			return text, err
 		}
 		text += resp.Content.Parts[0].Text
+	}
+	return text, nil
+}
+
+// The primary writes with the podcast effort ("none"); the fallback keeps the
+// global one ("low"), because GLM-5.3 on "none" answers with its reasoning
+// and draft dialogues instead of the script.
+func TestWriterLLMFallbackKeepsTheGlobalEffort(t *testing.T) {
+	url, seen := fakeLLM(t, "writer-model")
+	text, err := generate(WriterLLM(testConfig(url), quiet()))
+	if err != nil {
+		t.Fatal(err)
 	}
 	if text != "A: Привет." {
 		t.Errorf("answer %q", text)
 	}
-	if len(seen) != 2 {
-		t.Fatalf("requests %+v, want primary then fallback", seen)
+	got := seen()
+	want := []seenRequest{
+		{Model: "writer-model", MaxTokens: 1234, ReasoningEffort: "none"},
+		{Model: "fallback-model", MaxTokens: 1234, ReasoningEffort: "low"},
 	}
-	for i, want := range []string{"writer-model", "fallback-model"} {
-		if seen[i].Model != want || seen[i].ReasoningEffort != "none" || seen[i].MaxTokens != 1234 {
-			t.Errorf("request %d = %+v, want model %s with effort none", i, seen[i], want)
-		}
+	if !slices.Equal(got, want) {
+		t.Errorf("requests\n got %+v\nwant %+v (primary on the podcast effort, then fallback on the global one)", got, want)
+	}
+}
+
+func TestWriterLLMPrimaryAnswersWithoutTheFallback(t *testing.T) {
+	url, seen := fakeLLM(t)
+	if _, err := generate(WriterLLM(testConfig(url), quiet())); err != nil {
+		t.Fatal(err)
+	}
+	want := []seenRequest{{Model: "writer-model", MaxTokens: 1234, ReasoningEffort: "none"}}
+	if got := seen(); !slices.Equal(got, want) {
+		t.Errorf("requests %+v, want %+v", got, want)
+	}
+}
+
+func TestWriterLLMWithoutFallbackModel(t *testing.T) {
+	url, seen := fakeLLM(t, "writer-model")
+	cfg := testConfig(url)
+	cfg.FallbackModel = ""
+	if _, err := generate(WriterLLM(cfg, quiet())); err == nil {
+		t.Error("a missing writer model with no fallback answered")
+	}
+	want := []seenRequest{{Model: "writer-model", MaxTokens: 1234, ReasoningEffort: "none"}}
+	if got := seen(); !slices.Equal(got, want) {
+		t.Errorf("requests %+v, want only the primary %+v", got, want)
 	}
 }
 

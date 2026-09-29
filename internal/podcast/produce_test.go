@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/jpeg"
 	"os"
 	"os/exec"
@@ -93,8 +94,11 @@ func TestProduceScriptWritesTheMP3Atomically(t *testing.T) {
 	if res.Duration != res.RenderStats.Duration || res.Duration < 10*time.Second {
 		t.Errorf("duration %v, render %v", res.Duration, res.RenderStats.Duration)
 	}
-	if res.RenderTime <= 0 || res.EncodeTime <= 0 || res.Script.NumTurns() != 3 {
+	if res.RenderTime <= 0 || res.EncodeTime <= 0 || res.Script.NumTurns() != 3 || res.Stage != "" {
 		t.Errorf("result %+v", res)
+	}
+	if es := res.EncodeStats; !es.Measured || es.Encodes < 1 || es.Trim > 0 {
+		t.Errorf("encode stats %+v, want the true peak measured", es)
 	}
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 1 {
@@ -138,27 +142,39 @@ func TestProduceScriptWritesTheMP3Atomically(t *testing.T) {
 func TestProduceScriptLeavesNothingOnFailure(t *testing.T) {
 	needFFmpeg(t)
 	cases := []struct {
-		name string
-		set  func(f *renderFakeTTS)
-		dst  func(dir string) string
-		is   error
+		name  string
+		set   func(f *renderFakeTTS)
+		dst   func(dir string) string
+		is    error
+		stage string
 	}{
 		{
-			name: "tts down",
-			set:  func(f *renderFakeTTS) { f.takes[speechText(renderSentence)] = []renderTake{{kind: "unavailable"}} },
-			dst:  func(dir string) string { return filepath.Join(dir, "x.mp3") },
-			is:   tts.ErrUnavailable,
+			name:  "tts down",
+			set:   func(f *renderFakeTTS) { f.takes[speechText(renderSentence)] = []renderTake{{kind: "unavailable"}} },
+			dst:   func(dir string) string { return filepath.Join(dir, "x.mp3") },
+			is:    tts.ErrUnavailable,
+			stage: StageRender,
 		},
 		{
-			name: "cancelled",
-			set:  func(f *renderFakeTTS) {},
-			dst:  func(dir string) string { return filepath.Join(dir, "x.mp3") },
-			is:   context.Canceled,
+			name:  "cancelled",
+			set:   func(f *renderFakeTTS) {},
+			dst:   func(dir string) string { return filepath.Join(dir, "x.mp3") },
+			is:    context.Canceled,
+			stage: StageRender,
 		},
 		{
-			name: "no such directory",
-			set:  func(f *renderFakeTTS) {},
-			dst:  func(dir string) string { return filepath.Join(dir, "missing", "x.mp3") },
+			// Three chunks allow no drop: the script itself cannot be said.
+			name:  "drop budget spent",
+			set:   func(f *renderFakeTTS) { f.takes[speechText(renderSentence)] = []renderTake{{kind: "runaway"}} },
+			dst:   func(dir string) string { return filepath.Join(dir, "x.mp3") },
+			is:    errTooManyDrops,
+			stage: StageScript,
+		},
+		{
+			name:  "no such directory",
+			set:   func(f *renderFakeTTS) {},
+			dst:   func(dir string) string { return filepath.Join(dir, "missing", "x.mp3") },
+			stage: StageEncode,
 		},
 	}
 	for _, tc := range cases {
@@ -177,6 +193,9 @@ func TestProduceScriptLeavesNothingOnFailure(t *testing.T) {
 			}
 			if tc.is != nil && !errors.Is(err, tc.is) {
 				t.Errorf("err = %v, want %v", err, tc.is)
+			}
+			if res.Stage != tc.stage {
+				t.Errorf("stage %q, want %q", res.Stage, tc.stage)
 			}
 			if res.Script.NumTurns() != 3 {
 				t.Error("the script is not reported with the failure")
@@ -210,7 +229,7 @@ func TestProduceWritesThenRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.WriteStats.WriterCalls == 0 || res.WriteTime <= 0 || res.Script.NumTurns() == 0 || res.SizeBytes == 0 {
+	if res.WriteStats.WriterCalls == 0 || res.WriteTime <= 0 || res.Script.NumTurns() == 0 || res.SizeBytes == 0 || res.Stage != "" {
 		t.Errorf("result %+v", res)
 	}
 	if !strings.Contains(res.Script.String(), "Марина: ") {
@@ -220,9 +239,59 @@ func TestProduceWritesThenRenders(t *testing.T) {
 	failing := &scriptFakeLLM{name: "writer", reply: func(string) (string, genai.FinishReason, error) {
 		return "", genai.FinishReasonStop, errors.New("provider down")
 	}}
-	_, err = Produce(context.Background(), scriptTestDigest(), NewWriter(failing, nil, renderShow, "Russian", renderLogger()), r,
+	res, err = Produce(context.Background(), scriptTestDigest(), NewWriter(failing, nil, renderShow, "Russian", renderLogger()), r,
 		EpisodeTags(scriptTestDigest(), "Шоу", nil), filepath.Join(t.TempDir(), "y.mp3"))
-	if err == nil || !strings.Contains(err.Error(), "write script") {
-		t.Errorf("err = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "write script") || res.Stage != StageWrite {
+		t.Errorf("err = %v, stage %q", err, res.Stage)
+	}
+}
+
+func TestProduceChecksTheTTSBeforeWritingTheScript(t *testing.T) {
+	writer := func() (*Writer, *scriptFakeLLM) {
+		llm := &scriptFakeLLM{name: "writer", reply: func(string) (string, genai.FinishReason, error) {
+			return "", genai.FinishReasonStop, errors.New("provider down")
+		}}
+		return NewWriter(llm, nil, renderShow, "Russian", renderLogger()), llm
+	}
+	d := scriptTestDigest()
+	tags := EpisodeTags(d, "Шоу", nil)
+
+	t.Run("tts down: no LLM call is paid for", func(t *testing.T) {
+		w, llm := writer()
+		sp := &voicedTTS{renderFakeTTS: newRenderFakeTTS(), err: fmt.Errorf("tts voices: %w: connection refused", tts.ErrUnavailable)}
+		res, err := Produce(context.Background(), d, w, NewRenderer(sp, renderShow, renderLogger()), tags, filepath.Join(t.TempDir(), "x.mp3"))
+		if !errors.Is(err, tts.ErrUnavailable) || res.Stage != StagePreflight {
+			t.Errorf("err = %v, stage %q; want tts.ErrUnavailable at %q", err, res.Stage, StagePreflight)
+		}
+		if len(llm.calls) != 0 || sp.calls != 1 {
+			t.Errorf("%d LLM calls and %d voice checks, want 0 and 1", len(llm.calls), sp.calls)
+		}
+	})
+	t.Run("a missing voice: no LLM call is paid for", func(t *testing.T) {
+		w, llm := writer()
+		sp := &voicedTTS{renderFakeTTS: newRenderFakeTTS(), voices: []string{"ryan"}}
+		res, err := Produce(context.Background(), d, w, NewRenderer(sp, renderShow, renderLogger()), tags, filepath.Join(t.TempDir(), "x.mp3"))
+		if err == nil || !strings.Contains(err.Error(), "vivian") || res.Stage != StagePreflight || len(llm.calls) != 0 {
+			t.Errorf("err = %v, stage %q, %d LLM calls", err, res.Stage, len(llm.calls))
+		}
+	})
+	t.Run("tts up: the script is written", func(t *testing.T) {
+		w, llm := writer()
+		sp := &voicedTTS{renderFakeTTS: newRenderFakeTTS(), voices: []string{"aiden", "vivian"}}
+		res, err := Produce(context.Background(), d, w, NewRenderer(sp, renderShow, renderLogger()), tags, filepath.Join(t.TempDir(), "x.mp3"))
+		if res.Stage != StageWrite || len(llm.calls) == 0 {
+			t.Errorf("err = %v, stage %q, %d LLM calls; want the writer to run (and fail)", err, res.Stage, len(llm.calls))
+		}
+	})
+}
+
+func TestScriptReusable(t *testing.T) {
+	for stage, want := range map[string]bool{
+		StageRender: true, StageEncode: true,
+		StagePreflight: false, StageWrite: false, StageScript: false, "": false, "publish": false,
+	} {
+		if got := ScriptReusable(stage); got != want {
+			t.Errorf("ScriptReusable(%q) = %v, want %v", stage, got, want)
+		}
 	}
 }

@@ -16,6 +16,14 @@ type Framing struct {
 	EveningLabel string
 	// SignoffNote is what one host says in the sign-off.
 	SignoffNote string
+	// MorningFarewell and EveningFarewell are how the hosts say goodbye: they
+	// name when the next episode comes, which the model cannot know. Left to
+	// itself it invented a cadence («до встречи через неделю» on the real
+	// 2026-09-29-2 episode, «до завтра» on a morning one), and the judge never
+	// checks a sign-off. Empty means neutralFarewell, for a framing without a
+	// schedule (a one-off deep dive).
+	MorningFarewell string
+	EveningFarewell string
 	// MissingOutro stands in for the outro text when the article has no
 	// "Что это значит…" block, so the closing still has a SOURCE to lean on.
 	MissingOutro string
@@ -24,13 +32,17 @@ type Framing struct {
 	OutlineNote string
 }
 
-// DailyFraming is the twice-a-day review.
+// DailyFraming is the twice-a-day review (DIGEST_AT 06:00 and 20:00): after
+// the morning episode comes the evening one, after the evening one the next
+// morning's.
 var DailyFraming = Framing{
-	MorningLabel: "утренний выпуск",
-	EveningLabel: "вечерний выпуск",
-	SignoffNote:  "текст выпуска со ссылками на все источники есть на сайте и в нашем телеграм-канале",
-	MissingOutro: "(в обзоре нет отдельного заключения)",
-	OutlineNote:  "(These headings are from the written review: never read them out verbatim, say the topic in your own words.)",
+	MorningLabel:    "утренний выпуск",
+	EveningLabel:    "вечерний выпуск",
+	SignoffNote:     "текст выпуска со ссылками на все источники есть на сайте и в нашем телеграм-канале",
+	MorningFarewell: "до вечера",
+	EveningFarewell: "до завтрашнего утра",
+	MissingOutro:    "(в обзоре нет отдельного заключения)",
+	OutlineNote:     "(These headings are from the written review: never read them out verbatim, say the topic in your own words.)",
 }
 
 // morningBefore is the hour (in the digest's time zone) before which an
@@ -39,16 +51,40 @@ const morningBefore = 12
 
 // EpisodeLabel names the episode published at at, in loc (nil = UTC).
 func (f Framing) EpisodeLabel(at time.Time, loc *time.Location) string {
-	if loc == nil {
-		loc = time.UTC
-	}
-	at = at.In(loc)
+	at = inZone(at, loc)
 	part := f.EveningLabel
-	if at.Hour() < morningBefore {
+	if isMorning(at) {
 		part = f.MorningLabel
 	}
 	return part + ", " + DateInWords(at)
 }
+
+// Farewell is the goodbye for the episode published at at, in loc (nil =
+// UTC): the morning episode says «до вечера», the evening one «до
+// завтрашнего утра».
+func (f Framing) Farewell(at time.Time, loc *time.Location) string {
+	out := f.EveningFarewell
+	if isMorning(inZone(at, loc)) {
+		out = f.MorningFarewell
+	}
+	if out == "" {
+		return neutralFarewell
+	}
+	return out
+}
+
+// neutralFarewell promises no time: the closing prompt needs some goodbye,
+// and an empty one would leave the model to invent a schedule again.
+const neutralFarewell = "до следующего выпуска"
+
+func inZone(at time.Time, loc *time.Location) time.Time {
+	if loc == nil {
+		loc = time.UTC
+	}
+	return at.In(loc)
+}
+
+func isMorning(at time.Time) bool { return at.Hour() < morningBefore }
 
 // ordinalDays are the neuter nominative ordinals used for a date
 // («двадцать девятое»). Digits are read correctly 37% of the time and never in

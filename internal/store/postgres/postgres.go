@@ -120,10 +120,56 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		return err
 	}
 
-	// One row per digest: the podcast worker's state machine. The worker is
-	// a queue over this table, so the retry schedule (next_attempt_at) lives
-	// here and survives restarts.
-	if _, err := pool.Exec(ctx, `
+	if err := migratePodcasts(ctx, pool); err != nil {
+		return err
+	}
+
+	// The podcast queue scans digests by a published_at lookback window every
+	// couple of minutes; the podcasts side is reached through its primary key.
+	// LastDigestAt and the archive's ORDER BY benefit from the same index.
+	_, err := pool.Exec(ctx,
+		`CREATE INDEX IF NOT EXISTS digests_published_at_idx ON digests (published_at)`,
+	)
+	return err
+}
+
+// podcastsMigrationLock serializes migratePodcasts between pods that start
+// together, so exactly one of them sees the table missing and seeds it.
+const podcastsMigrationLock = 0x7064_6361_7374 // "pdcast"
+
+// predatesPodcasts is the last_error of the rows migratePodcasts seeds.
+const predatesPodcasts = "no episode: the digest predates the podcast feature"
+
+// migratePodcasts creates the podcasts table: one row per digest, the podcast
+// worker's state machine. The worker is a queue over this table, so the retry
+// schedule (next_attempt_at) lives here and survives restarts.
+//
+// The table is created together with its seed, in one transaction: every
+// digest that already exists gets a failed row, so switching the podcast on
+// posts nothing old. Their announcement ids were never recorded (the column
+// is new), so the newest one or two digests inside the lookback would
+// otherwise go out as standalone posts hours after their announcements
+// instead of as replies to them. The first episode in the channel is the
+// first digest this build announces; the price is that the older digests get
+// no player on the site either. A crash between creating and seeding rolls
+// both back, so the next start seeds.
+func migratePodcasts(ctx context.Context, pool *pgxpool.Pool) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(podcastsMigrationLock)); err != nil {
+		return err
+	}
+	var created bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('podcasts') IS NULL`).Scan(&created); err != nil {
+		return err
+	}
+	// claim is the fencing token ClaimPodcast issues; SavePodcast only
+	// writes for the current one.
+	if _, err := tx.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS podcasts (
 			digest_id       BIGINT PRIMARY KEY REFERENCES digests(id) ON DELETE CASCADE,
 			status          TEXT NOT NULL DEFAULT 'pending',
@@ -135,20 +181,29 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 			script          TEXT NOT NULL DEFAULT '',
 			tg_message_id   BIGINT,
 			next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			claim           BIGINT NOT NULL DEFAULT 0,
 			created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)
 	`); err != nil {
 		return err
 	}
-
-	// The podcast queue scans digests by a published_at lookback window every
-	// couple of minutes; the podcasts side is reached through its primary key.
-	// LastDigestAt and the archive's ORDER BY benefit from the same index.
-	_, err := pool.Exec(ctx,
-		`CREATE INDEX IF NOT EXISTS digests_published_at_idx ON digests (published_at)`,
-	)
-	return err
+	// A table made by the first podcast build predates claims.
+	if _, err := tx.Exec(ctx,
+		`ALTER TABLE podcasts ADD COLUMN IF NOT EXISTS claim BIGINT NOT NULL DEFAULT 0`,
+	); err != nil {
+		return err
+	}
+	if created {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO podcasts (digest_id, status, last_error)
+			 SELECT id, 'failed', $1 FROM digests
+			 ON CONFLICT (digest_id) DO NOTHING`, predatesPodcasts,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) IsProcessed(ctx context.Context, sourceName, externalID string) (bool, error) {

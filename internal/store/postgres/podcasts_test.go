@@ -2,10 +2,12 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,6 +114,13 @@ func TestMigrationsIdempotentAndUpgradeLegacy(t *testing.T) {
 	conn.Close(ctx)
 
 	st := openTestStore(t, dsn)
+	// A digest of the new build, saved after the podcasts table exists: the
+	// later migrations must not seed it.
+	newID, err := st.SaveDigest(ctx, domain.Digest{Slug: "new", Title: "New", Article: "a", URL: "https://x/digests/new",
+		PeriodStart: time.Now().Add(-time.Hour), PeriodEnd: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 2; i++ {
 		if err := migrate(ctx, st.pool); err != nil {
 			t.Fatalf("migrate run %d: %v", i+2, err)
@@ -125,10 +134,58 @@ func TestMigrationsIdempotentAndUpgradeLegacy(t *testing.T) {
 	if d.AnnounceMessageID != 0 {
 		t.Errorf("legacy AnnounceMessageID = %d, want 0", d.AnnounceMessageID)
 	}
+
+	// The digest from before the podcast feature is seeded as failed, so the
+	// switch-on does not post it standalone; the new one is left to the queue.
+	var status, lastErr string
+	if err := st.pool.QueryRow(ctx, `SELECT status, last_error FROM podcasts WHERE digest_id = $1`, d.ID).
+		Scan(&status, &lastErr); err != nil || status != domain.PodcastFailed || lastErr != predatesPodcasts {
+		t.Errorf("legacy digest's podcast row: status %q last_error %q err %v", status, lastErr, err)
+	}
+	var rows int
+	_ = st.pool.QueryRow(ctx, `SELECT count(*) FROM podcasts WHERE digest_id = $1`, newID).Scan(&rows)
+	if rows != 0 {
+		t.Errorf("a digest saved after the migration got a seeded row")
+	}
+	jobs, err := st.PodcastQueue(ctx, time.Now().Add(-48*time.Hour), 0, 0)
+	if err != nil || len(jobs) != 1 || jobs[0].Digest.ID != newID {
+		t.Errorf("queue after the migration: %d jobs, err %v; want only the new digest", len(jobs), err)
+	}
+	if _, ok, err := st.ClaimPodcast(ctx, d.ID, time.Minute); err != nil || ok {
+		t.Errorf("claim of the seeded digest: ok=%v err=%v", ok, err)
+	}
 	var idx bool
 	if err := st.pool.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'digests_published_at_idx')`).Scan(&idx); err != nil || !idx {
 		t.Errorf("digests_published_at_idx missing (err=%v)", err)
+	}
+}
+
+// TestMigrationAddsClaimToAnEarlyTable: a podcasts table made by the first
+// podcast build, without the claim column, gets it, and being there already,
+// it is not seeded.
+func TestMigrationAddsClaimToAnEarlyTable(t *testing.T) {
+	ctx := context.Background()
+	dsn := testDB(t)
+	st := openTestStore(t, dsn)
+	id, err := st.SaveDigest(ctx, domain.Digest{Slug: "d", Title: "T", Article: "a", URL: "u",
+		PeriodStart: time.Now().Add(-time.Hour), PeriodEnd: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE podcasts DROP COLUMN claim`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, st.pool); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	var rows int
+	_ = st.pool.QueryRow(ctx, `SELECT count(*) FROM podcasts`).Scan(&rows)
+	if rows != 0 {
+		t.Errorf("an existing table was seeded: %d rows", rows)
+	}
+	if p := claim(t, st, id); p.Claim != 1 {
+		t.Errorf("first claim token %d, want 1", p.Claim)
 	}
 }
 
@@ -204,22 +261,21 @@ func TestPodcastQueue(t *testing.T) {
 		announced bool
 		noSlug    bool
 		podcast   *domain.Podcast
-		next      time.Time // next_attempt_at for podcast
+		retryIn   time.Duration // next_attempt_at for podcast, from now
 	}
-	future := time.Now().Add(time.Hour)
-	past := time.Now().Add(-time.Minute)
+	const future, due = time.Hour, 0
 	fixtures := map[string]fixture{
 		"announced-no-row":   {ago: 3 * time.Hour, announced: true},
-		"backoff":            {ago: 1 * time.Hour, announced: true, podcast: &domain.Podcast{Status: domain.PodcastPending, Attempts: 1}, next: future},
+		"backoff":            {ago: 1 * time.Hour, announced: true, podcast: &domain.Podcast{Status: domain.PodcastPending, Attempts: 1}, retryIn: future},
 		"unannounced-old":    {ago: 2 * time.Hour},
 		"unannounced-fresh":  {ago: 5 * time.Minute},
 		"beyond-lookback":    {ago: 20 * time.Hour, announced: true},
-		"published":          {ago: 6 * time.Hour, announced: true, podcast: &domain.Podcast{Status: domain.PodcastPublished, FileName: "p.mp3", TelegramMsgID: 9}, next: past},
-		"failed":             {ago: 7 * time.Hour, announced: true, podcast: &domain.Podcast{Status: domain.PodcastFailed, Attempts: 4}, next: past},
-		"rendered-due":       {ago: 4 * time.Hour, announced: true, podcast: &domain.Podcast{Status: domain.PodcastRendered, FileName: "hn-digest-r.mp3", DurationSec: 812, SizeBytes: 6512345, Script: "Марина: привет"}, next: past},
-		"pending-due":        {ago: 90 * time.Minute, announced: true, podcast: &domain.Podcast{Status: domain.PodcastPending, Attempts: 2, LastError: "tts down"}, next: past},
+		"published":          {ago: 6 * time.Hour, announced: true, podcast: &domain.Podcast{Status: domain.PodcastPublished, FileName: "p.mp3", TelegramMsgID: 9}, retryIn: due},
+		"failed":             {ago: 7 * time.Hour, announced: true, podcast: &domain.Podcast{Status: domain.PodcastFailed, Attempts: 4}, retryIn: due},
+		"rendered-due":       {ago: 4 * time.Hour, announced: true, podcast: &domain.Podcast{Status: domain.PodcastRendered, FileName: "hn-digest-r.mp3", DurationSec: 812, SizeBytes: 6512345, Script: "Марина: привет"}, retryIn: due},
+		"pending-due":        {ago: 90 * time.Minute, announced: true, podcast: &domain.Podcast{Status: domain.PodcastPending, Attempts: 2, LastError: "tts down"}, retryIn: due},
 		"legacy-null-slug":   {ago: 3 * time.Hour, announced: true, noSlug: true},
-		"unannounced-future": {ago: 3 * time.Hour, podcast: &domain.Podcast{Status: domain.PodcastPending}, next: future},
+		"unannounced-future": {ago: 3 * time.Hour, podcast: &domain.Podcast{Status: domain.PodcastPending}, retryIn: future},
 	}
 	ids := map[string]int64{}
 	names := map[int64]string{}
@@ -246,7 +302,8 @@ func TestPodcastQueue(t *testing.T) {
 		if f.podcast != nil {
 			p := *f.podcast
 			p.DigestID = id
-			if err := st.SavePodcast(ctx, p, f.next); err != nil {
+			p.Claim = claim(t, st, id).Claim
+			if err := st.SavePodcast(ctx, p, f.retryIn); err != nil {
 				t.Fatalf("SavePodcast %s: %v", name, err)
 			}
 		}
@@ -330,6 +387,17 @@ func TestPodcastQueue(t *testing.T) {
 	}
 }
 
+// claim claims digestID's job with no lease, so it is due again at once, and
+// fails the test unless the claim succeeds.
+func claim(t *testing.T, st *Store, digestID int64) domain.Podcast {
+	t.Helper()
+	p, ok, err := st.ClaimPodcast(context.Background(), digestID, 0)
+	if err != nil || !ok {
+		t.Fatalf("ClaimPodcast %d: ok=%v err=%v", digestID, ok, err)
+	}
+	return p
+}
+
 func TestSavePodcastAndDigestPodcast(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t, testDB(t))
@@ -347,10 +415,15 @@ func TestSavePodcastAndDigestPodcast(t *testing.T) {
 	if _, ok, err := st.DigestPodcast(ctx, id); err != nil || ok {
 		t.Fatalf("DigestPodcast before any row: ok=%v err=%v", ok, err)
 	}
+	// Only a claim creates the row; a save without one writes nothing.
+	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id, Status: domain.PodcastRendered, FileName: "x.mp3"}, 0); !errors.Is(err, store.ErrNotClaimed) {
+		t.Fatalf("SavePodcast without a claim: err=%v, want ErrNotClaimed", err)
+	}
+	c := claim(t, st, id)
 
-	// Pending with a failure; zero nextAttemptAt means "due now".
+	// Pending with a failure; zero retryIn means "due now".
 	longErr := "ffmpeg: \x00bad\xffbyte " + strings.Repeat("я", 3000)
-	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id, Attempts: 1, LastError: longErr}, time.Time{}); err != nil {
+	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id, Attempts: 1, LastError: longErr, Claim: c.Claim}, 0); err != nil {
 		t.Fatalf("SavePodcast pending: %v", err)
 	}
 	var status, lastErr string
@@ -372,11 +445,11 @@ func TestSavePodcastAndDigestPodcast(t *testing.T) {
 		t.Error("DigestPodcast with no file: want ok=false")
 	}
 
-	// Upsert to rendered.
+	// Update to rendered.
 	time.Sleep(10 * time.Millisecond)
 	rendered := domain.Podcast{DigestID: id, Status: domain.PodcastRendered, FileName: "hn-digest-d.mp3",
-		DurationSec: 812, SizeBytes: 6512345, Script: "Марина: привет\nОлег: здравствуйте"}
-	if err := st.SavePodcast(ctx, rendered, time.Time{}); err != nil {
+		DurationSec: 812, SizeBytes: 6512345, Script: "Марина: привет\nОлег: здравствуйте", Claim: c.Claim}
+	if err := st.SavePodcast(ctx, rendered, 0); err != nil {
 		t.Fatalf("SavePodcast rendered: %v", err)
 	}
 	p, ok, err := st.DigestPodcast(ctx, id)
@@ -394,13 +467,21 @@ func TestSavePodcastAndDigestPodcast(t *testing.T) {
 	var count int
 	_ = st.pool.QueryRow(ctx, `SELECT created_at, (SELECT count(*) FROM podcasts) FROM podcasts WHERE digest_id = $1`, id).Scan(&created2, &count)
 	if !created2.Equal(created1) || count != 1 {
-		t.Errorf("upsert must keep one row and created_at: count=%d created %v -> %v", count, created1, created2)
+		t.Errorf("saves must keep one row and created_at: count=%d created %v -> %v", count, created1, created2)
 	}
 
-	// Backoff: a future next_attempt_at keeps it out of the queue.
+	// Backoff: next_attempt_at is retryIn ahead on the database clock, and
+	// keeps the row out of the queue meanwhile.
 	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id, Status: domain.PodcastRendered, Attempts: 1,
-		FileName: "hn-digest-d.mp3", LastError: "telegram 502"}, time.Now().Add(15*time.Minute)); err != nil {
+		FileName: "hn-digest-d.mp3", LastError: "telegram 502", Claim: c.Claim}, 15*time.Minute); err != nil {
 		t.Fatal(err)
+	}
+	var ahead float64
+	if err := st.pool.QueryRow(ctx, `SELECT EXTRACT(EPOCH FROM next_attempt_at - NOW()) FROM podcasts WHERE digest_id = $1`, id).Scan(&ahead); err != nil {
+		t.Fatal(err)
+	}
+	if ahead < 14*60 || ahead > 15*60 {
+		t.Errorf("next_attempt_at is %.0fs ahead, want ~900s", ahead)
 	}
 	if jobs, err := st.PodcastQueue(ctx, time.Now().Add(-time.Hour), time.Minute, 0); err != nil || len(jobs) != 0 {
 		t.Errorf("queue during backoff = %d jobs, err %v; want 0", len(jobs), err)
@@ -408,7 +489,7 @@ func TestSavePodcastAndDigestPodcast(t *testing.T) {
 
 	// Published: telegram id stored; still playable on the site; out of the queue.
 	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id, Status: domain.PodcastPublished,
-		FileName: "hn-digest-d.mp3", DurationSec: 812, SizeBytes: 6512345, TelegramMsgID: 4242}, time.Time{}); err != nil {
+		FileName: "hn-digest-d.mp3", DurationSec: 812, SizeBytes: 6512345, TelegramMsgID: 4242, Claim: c.Claim}, 0); err != nil {
 		t.Fatal(err)
 	}
 	p, ok, err = st.DigestPodcast(ctx, id)
@@ -419,11 +500,11 @@ func TestSavePodcastAndDigestPodcast(t *testing.T) {
 		t.Errorf("queue after publish = %d jobs, err %v; want 0", len(jobs), err)
 	}
 
-	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id, Status: "bogus"}, time.Time{}); err == nil {
+	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id, Status: "bogus", Claim: c.Claim}, 0); err == nil {
 		t.Error("SavePodcast with unknown status: want error")
 	}
-	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id + 999}, time.Time{}); err == nil {
-		t.Error("SavePodcast for a missing digest: want foreign-key error")
+	if _, _, err := st.ClaimPodcast(ctx, id+999, 0); err == nil {
+		t.Error("ClaimPodcast for a missing digest: want foreign-key error")
 	}
 	if _, ok, err := st.DigestPodcast(ctx, id+999); err != nil || ok {
 		t.Errorf("DigestPodcast for unknown digest: ok=%v err=%v", ok, err)
@@ -436,5 +517,180 @@ func TestSavePodcastAndDigestPodcast(t *testing.T) {
 	_ = st.pool.QueryRow(ctx, `SELECT count(*) FROM podcasts`).Scan(&count)
 	if count != 0 {
 		t.Errorf("podcast rows after digest delete = %d, want 0", count)
+	}
+}
+
+// TestClaimPodcastIsAtomic races claims the way overlapping replicas do: of
+// many concurrent callers exactly one may get a job, whether its row is yet
+// to be created or exists and is due.
+func TestClaimPodcastIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t, testDB(t))
+
+	newDigest := func(slug string) int64 {
+		id, err := st.SaveDigest(ctx, domain.Digest{Slug: slug, Title: "T", Article: "a", URL: "u",
+			PeriodStart: time.Now().Add(-time.Hour), PeriodEnd: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	fresh, rendered := newDigest("fresh"), newDigest("rendered")
+	c := claim(t, st, rendered)
+	if err := st.SavePodcast(ctx, domain.Podcast{DigestID: rendered, Status: domain.PodcastRendered, Attempts: 2,
+		LastError: "publish: telegram 502", FileName: "hn-digest-rendered.mp3", DurationSec: 812, SizeBytes: 6512345,
+		Script: "Марина: привет", TelegramMsgID: 5, Claim: c.Claim}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	const racers = 16
+	const lease = 50 * time.Minute
+	race := func(id int64) (winners []domain.Podcast) {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range racers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				p, ok, err := st.ClaimPodcast(ctx, id, lease)
+				if err != nil {
+					t.Errorf("ClaimPodcast: %v", err)
+					return
+				}
+				if ok {
+					mu.Lock()
+					winners = append(winners, p)
+					mu.Unlock()
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		return winners
+	}
+
+	for _, tc := range []struct {
+		name  string
+		id    int64
+		check func(p domain.Podcast) bool
+	}{
+		{"missing row", fresh, func(p domain.Podcast) bool {
+			return p.DigestID == fresh && p.Status == domain.PodcastPending && p.Attempts == 0 && p.Claim == 1
+		}},
+		{"due row", rendered, func(p domain.Podcast) bool {
+			// The whole row comes back, and a new token.
+			return p.DigestID == rendered && p.Status == domain.PodcastRendered && p.Attempts == 2 &&
+				p.LastError == "publish: telegram 502" && p.FileName == "hn-digest-rendered.mp3" && p.DurationSec == 812 &&
+				p.SizeBytes == 6512345 && p.Script == "Марина: привет" && p.TelegramMsgID == 5 && p.Claim == c.Claim+1 &&
+				!p.UpdatedAt.IsZero()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			winners := race(tc.id)
+			if len(winners) != 1 {
+				t.Fatalf("%d of %d concurrent claims won, want exactly 1", len(winners), racers)
+			}
+			if !tc.check(winners[0]) {
+				t.Errorf("claimed %+v", winners[0])
+			}
+			// The lease is counted on the database clock.
+			var ahead float64
+			if err := st.pool.QueryRow(ctx, `SELECT EXTRACT(EPOCH FROM next_attempt_at - NOW()) FROM podcasts WHERE digest_id = $1`,
+				tc.id).Scan(&ahead); err != nil {
+				t.Fatal(err)
+			}
+			if ahead < (lease-time.Minute).Seconds() || ahead > lease.Seconds() {
+				t.Errorf("lease runs %.0fs, want ~%.0fs", ahead, lease.Seconds())
+			}
+			// Held: nobody else gets it until the lease runs out.
+			if _, ok, err := st.ClaimPodcast(ctx, tc.id, lease); err != nil || ok {
+				t.Errorf("claim during the lease: ok=%v err=%v", ok, err)
+			}
+			if jobs, err := st.PodcastQueue(ctx, time.Now().Add(-time.Hour), 0, 0); err != nil {
+				t.Fatal(err)
+			} else {
+				for _, j := range jobs {
+					if j.Digest.ID == tc.id {
+						t.Error("a claimed job is still in the queue")
+					}
+				}
+			}
+		})
+	}
+
+	// Published and failed rows are never claimed.
+	for _, status := range []string{domain.PodcastPublished, domain.PodcastFailed} {
+		id := newDigest("final-" + status)
+		c := claim(t, st, id)
+		if err := st.SavePodcast(ctx, domain.Podcast{DigestID: id, Status: status, Claim: c.Claim}, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := st.ClaimPodcast(ctx, id, lease); err != nil || ok {
+			t.Errorf("claim of a %s row: ok=%v err=%v", status, ok, err)
+		}
+	}
+}
+
+// TestSavePodcastFencing: a worker whose lease ran out and was claimed over
+// cannot overwrite the new owner's state, but its record of a published
+// episode wins, and nothing overwrites a published row.
+func TestSavePodcastFencing(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t, testDB(t))
+	id, err := st.SaveDigest(ctx, domain.Digest{Slug: "d", Title: "T", Article: "a", URL: "u",
+		PeriodStart: time.Now().Add(-time.Hour), PeriodEnd: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := func() (status string, claim, tg int64) {
+		t.Helper()
+		var tgp *int64
+		if err := st.pool.QueryRow(ctx, `SELECT status, claim, tg_message_id FROM podcasts WHERE digest_id = $1`, id).
+			Scan(&status, &claim, &tgp); err != nil {
+			t.Fatal(err)
+		}
+		if tgp != nil {
+			tg = *tgp
+		}
+		return
+	}
+
+	a := claim(t, st, id) // A's lease (0) runs out at once…
+	b := claim(t, st, id) // …and B claims the job over
+	if b.Claim <= a.Claim {
+		t.Fatalf("tokens %d then %d, want increasing", a.Claim, b.Claim)
+	}
+
+	late := a
+	late.Status, late.FileName = domain.PodcastRendered, "late.mp3"
+	if err := st.SavePodcast(ctx, late, 0); !errors.Is(err, store.ErrNotClaimed) {
+		t.Fatalf("stale save: err=%v, want ErrNotClaimed", err)
+	}
+	if status, c, _ := row(); status != domain.PodcastPending || c != b.Claim {
+		t.Fatalf("after the stale save: status %s claim %d, want B's pending row", status, c)
+	}
+
+	b.Status, b.FileName = domain.PodcastRendered, "b.mp3"
+	if err := st.SavePodcast(ctx, b, 0); err != nil {
+		t.Fatalf("owner's save: %v", err)
+	}
+
+	// A posted after all (its upload outlived its lease): recorded anyway.
+	posted := a
+	posted.Status, posted.FileName, posted.TelegramMsgID = domain.PodcastPublished, "a.mp3", 111
+	if err := st.SavePodcast(ctx, posted, 0); err != nil {
+		t.Fatalf("stale published save: %v", err)
+	}
+	// B's own post, its release, anything: the published row stays.
+	for _, s := range []string{domain.PodcastPublished, domain.PodcastPending, domain.PodcastFailed} {
+		b.Status, b.TelegramMsgID = s, 222
+		if err := st.SavePodcast(ctx, b, 0); !errors.Is(err, store.ErrNotClaimed) {
+			t.Errorf("%s save over a published row: err=%v, want ErrNotClaimed", s, err)
+		}
+	}
+	if status, _, tg := row(); status != domain.PodcastPublished || tg != 111 {
+		t.Errorf("row %s tg %d, want published 111", status, tg)
 	}
 }

@@ -145,4 +145,147 @@ func TestContentPreservedAndRejectRewrite(t *testing.T) {
 	if r := rejectRewrite("Это стоило 20 долларов в месяц для всех.", "Это стоило двадцать долларов в месяц для всех.", gate); r != "" {
 		t.Errorf("digit fix rejected: %s", r)
 	}
+	// A transcription changes every Latin stem: they are what the gate asked
+	// to change, not lost content (this was «content lost (kept 0.33)»).
+	latin := []lineProblem{{msg: gateMessage(gateLatin, "Bartender")}}
+	rundown := "Новый релиз сломал Bartender, Sane Bar, Hidden Bar, Ice и Dozer в macOS Tahoe."
+	if r := rejectRewrite(rundown, "Новый релиз сломал Бартендер, Сейн Бар, Хидден Бар, Айс и Дозер в Мак О Эс Тахо.", latin); r != "" {
+		t.Errorf("transcription rejected: %s", r)
+	}
+	if r := rejectRewrite("Переход с iOS 26 на iOS 27 в Xcode и SwiftUI ломает старые проекты.",
+		"Переход с Ай О Эс двадцать шесть на двадцать семь в Икскоде и Свифт Ю Ай ломает старые проекты.", latin); r != "" {
+		t.Errorf("transcription rejected: %s", r)
+	}
+	// Dropping the Cyrillic content is still refused.
+	long := "Новый релиз сломал Bartender и Sane Bar, встроенная пипетка вешает систему, камера крашит панель."
+	if r := rejectRewrite(long, "Новый релиз сломал Бартендер и Сейн Бар, встроенная пипетка вешает систему, камера крашит панель.", latin); r != "" {
+		t.Errorf("transcription rejected: %s", r)
+	}
+	if r := rejectRewrite(long, "Бартендер и Сейн Бар теперь работают, пишут пользователи на форуме поддержки.", latin); !strings.HasPrefix(r, "content lost") {
+		t.Errorf("lost content accepted: %q", r)
+	}
+	// A runaway rewrite is refused.
+	if r := rejectRewrite("Пока, Олег.", "Пока, Олег. "+strings.Repeat("И ещё одно соображение напоследок. ", 5), []lineProblem{{msg: "too short"}}); !strings.HasPrefix(r, "grew") {
+		t.Errorf("runaway rewrite: %q", r)
+	}
+}
+
+func TestFixSignoffCadence(t *testing.T) {
+	cases := []struct {
+		in, farewell, want string
+	}{
+		// The real 2026-09-29-2 evening episode.
+		{"Спасибо, что слушали нас сегодня, и до встречи через неделю.", "до завтрашнего утра",
+			"Спасибо, что слушали нас сегодня, и до завтрашнего утра."},
+		{"Пока, Марина, до встречи через неделю.", "до завтрашнего утра", "Пока, Марина, до завтрашнего утра."},
+		// «До завтра» on a morning episode (a research run).
+		{"До завтра, Олег.", "до вечера", "До вечера, Олег."},
+		{"Всем спасибо и увидимся на следующей неделе!", "до вечера", "Всем спасибо и до вечера!"},
+		// Already right.
+		{"Пока, Олег, до вечера.", "до вечера", "Пока, Олег, до вечера."},
+		{"Спасибо, что слушали, и до завтрашнего утра.", "до завтрашнего утра", "Спасибо, что слушали, и до завтрашнего утра."},
+		// Not a goodbye: a deadline stays a deadline.
+		{"Решение суда ожидается на следующей неделе.", "до вечера", "Решение суда ожидается на следующей неделе."},
+		{"Блок обещали снять до завтра.", "до вечера", "Блок обещали снять до завтра."},
+		{"Спасибо, что напомнила: блок снимут до завтрашнего утра.", "до вечера", "Спасибо, что напомнила: блок снимут до завтрашнего утра."},
+		// «до завтра» must not fire inside «до завтрашнего», nor «до утра» inside «до утраты».
+		{"Пока, и до завтрашнего вечера.", "до вечера", "Пока, и до вечера."},
+		{"Спасибо, это грозит до утраты данных.", "до вечера", "Спасибо, это грозит до утраты данных."},
+		// A framing without a farewell changes nothing.
+		{"Пока, Марина, до встречи через неделю.", "", "Пока, Марина, до встречи через неделю."},
+	}
+	for _, tc := range cases {
+		got, n := fixSignoffCadence(tc.in, tc.farewell)
+		if got != tc.want || (n > 0) != (tc.in != tc.want) {
+			t.Errorf("fixSignoffCadence(%q, %q) = %q,%d want %q", tc.in, tc.farewell, got, n, tc.want)
+		}
+	}
+}
+
+func TestExtendBareGoodbye(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"Пока, Олег.", "Пока, Олег, до вечера."},
+		{"Пока, Марина.", "Пока, Марина, до вечера."},
+		{"Спасибо, Марина.", "Спасибо, Марина, до вечера."},
+		{"Пока, Олег!", "Пока, Олег, до вечера!"},
+		{"Счастливо, олег.", "Счастливо, олег, до вечера."},
+		{"Всем пока!", "Всем пока, до вечера!"},
+		{"Пока.", "Пока, до вечера."},
+		// Already passes the gate: extending would say goodbye twice.
+		{"До встречи, Олег.", "До встречи, Олег."},
+		{"До свидания, Марина.", "До свидания, Марина."},
+		{"Пока, Олег, до вечера.", "Пока, Олег, до вечера."},
+		// Not a host, not a goodbye.
+		{"Пока, Вася.", "Пока, Вася."},
+		{"Да, конечно.", "Да, конечно."},
+	}
+	for _, tc := range cases {
+		got, ok := extendBareGoodbye(tc.in, scriptTestNames, "до вечера")
+		if got != tc.want || ok != (tc.in != tc.want) {
+			t.Errorf("extendBareGoodbye(%q) = %q,%v want %q", tc.in, got, ok, tc.want)
+		}
+		if ok && len(hardViolations(got)) > 0 {
+			t.Errorf("%q still fails %v", got, hardViolations(got))
+		}
+	}
+	if got, ok := extendBareGoodbye("Пока, Олег.", scriptTestNames, ""); ok || got != "Пока, Олег." {
+		t.Errorf("no farewell: %q", got)
+	}
+}
+
+func TestFixHostGender(t *testing.T) {
+	cases := []struct {
+		in   string
+		host int
+		want string
+	}{
+		// The implementation run: Марина (A) in the masculine.
+		{"Согласен, если выпустят, это будет честнее.", 0, "Согласна, если выпустят, это будет честнее."},
+		{"Я не уверен, что это сработает.", 0, "Я не уверена, что это сработает."},
+		{"Честно, я понял это только сейчас, и я рад.", 0, "Честно, я поняла это только сейчас, и я рада."},
+		{"Согласна, звучит разумно для всех.", 1, "Согласен, звучит разумно для всех."},
+		{"Я бы согласилась, но есть нюанс.", 1, "Я бы согласился, но есть нюанс."},
+		{"Я удивлён, что никто не заметил.", 0, "Я удивлена, что никто не заметил."},
+		// Already right, or about the other host.
+		{"Согласна, звучит разумно для всех.", 0, "Согласна, звучит разумно для всех."},
+		{"Согласен ли ты с этим, Олег?", 0, "Согласен ли ты с этим, Олег?"},
+		{"Олег, ты уверен, что это так?", 0, "Олег, ты уверен, что это так?"},
+		{"Я радуюсь, что это закончилось.", 0, "Я радуюсь, что это закончилось."},
+		{"Он понял это раньше всех.", 0, "Он понял это раньше всех."},
+	}
+	for _, tc := range cases {
+		got, ok := fixHostGender(tc.in, tc.host)
+		if got != tc.want || ok != (tc.in != tc.want) {
+			t.Errorf("fixHostGender(%q, %d) = %q,%v want %q", tc.in, tc.host, got, ok, tc.want)
+		}
+	}
+}
+
+// The sign-off rules reach only the last turns: the «what comes next» turns
+// before them may carry a sourced date.
+func TestCleanupSignoffScope(t *testing.T) {
+	w := NewWriter(nil, nil, scriptTestShow, "Russian", scriptTestLogger())
+	segs := []Segment{
+		{Turns: []Turn{{0, "Сегодня про суды и сроки, и это важная тема."}, {1, "Давай начнём, время идёт быстро."}}},
+		{Turns: []Turn{
+			// Out of reach, though it reads like a goodbye.
+			{0, "Решение суда ожидается на следующей неделе, и до встречи через неделю."},
+			{1, "Тогда подождём и посмотрим, что они скажут."},
+			{0, "Текст выпуска со ссылками есть на сайте и в нашем телеграм-канале."},
+			{1, "Спасибо, что слушали, и до встречи через неделю."},
+			{0, "Пока, Олег, до встречи через неделю."},
+		}},
+	}
+	var st WriteStats
+	w.cleanup(segs, scriptTestNames, newEpisodeNames(nil), "до вечера", &st)
+	last := segs[1].Turns
+	if last[0].Text != "Решение суда ожидается на следующей неделе, и до встречи через неделю." {
+		t.Errorf("a turn before the sign-off changed: %q", last[0].Text)
+	}
+	if last[3].Text != "Спасибо, что слушали, и до вечера." || last[4].Text != "Пока, Олег, до вечера." {
+		t.Errorf("sign-off = %q / %q", last[3].Text, last[4].Text)
+	}
+	if st.FarewellsFixed != 2 {
+		t.Errorf("farewells fixed = %d", st.FarewellsFixed)
+	}
 }

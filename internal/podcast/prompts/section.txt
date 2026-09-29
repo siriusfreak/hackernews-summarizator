@@ -2,6 +2,7 @@
 
 SOURCE — THIS PART OF THE REVIEW (the only facts you may use):
 {{SECTION_TEXT}}
+{{NAMES}}
 
 THE EPISODE
 - Episode: {{EPISODE_LABEL}}.

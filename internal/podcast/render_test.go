@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -328,18 +329,26 @@ func TestRenderGoodTakeNeedsOneRequest(t *testing.T) {
 	}
 }
 
+// resplitTurn is a one-chunk turn of three sentences, each at least
+// chunkMinRunes long, so a re-split renders them one by one.
+const resplitTurn = "Первое предложение про компилятор и сборку. Второе предложение про тесты и скорость. Третье предложение про релиз и дальнейшие планы."
+
 func TestRenderResplitsAChunkThatKeepsFailing(t *testing.T) {
-	turn := "Первое предложение про компилятор и сборку. Второе предложение про тесты и скорость. Третье предложение про релиз и планы."
-	text := speechText(turn)
+	text := speechText(resplitTurn)
 	sents := Sentences(text)
 	if len(sents) != 3 {
 		t.Fatalf("sentences %q", sents)
+	}
+	for _, s := range sents {
+		if n := utf8.RuneCountInString(s); n < chunkMinRunes {
+			t.Fatalf("sentence %q has %d runes; the test needs every one to stand alone", s, n)
+		}
 	}
 	fake := newRenderFakeTTS()
 	fake.takes[text] = []renderTake{{heard: "-"}}
 	r := NewRenderer(fake, renderShow, renderLogger(), WithTranscriber(&renderFakeSTT{tts: fake}))
 
-	pcm, _, st, err := r.RenderWithStats(context.Background(), oneTurn(turn))
+	pcm, _, st, err := r.RenderWithStats(context.Background(), oneTurn(resplitTurn))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,6 +373,156 @@ func TestRenderResplitsAChunkThatKeepsFailing(t *testing.T) {
 	}
 	if fmt.Sprint(gaps) != fmt.Sprint([]int{gapSameMs, gapSameMs}) {
 		t.Errorf("gaps %v, want the same-speaker pause between sentences", gaps)
+	}
+}
+
+func TestRenderResplitKeepsShortSentencesWithANeighbour(t *testing.T) {
+	long1 := "Первое длинное предложение про компилятор, сборку и тесты в большом проекте."
+	long2 := "Второе длинное предложение про релиз, дальнейшие планы и скорость работы."
+	cases := []struct {
+		name   string
+		turn   string
+		pieces []string // what the re-split sends to TTS, in order
+	}{
+		{
+			// «Да.» alone is what the model drawls, and too short for the
+			// slow and recall checks to notice.
+			name:   "a short sentence goes out with the next one",
+			turn:   "Да. " + long1 + " " + long2,
+			pieces: []string{"Да. " + long1, long2},
+		},
+		{
+			// Merging would leave one piece, i.e. no re-split at all: the
+			// long sentence keeps its own fresh attempts instead.
+			name:   "a chunk that would collapse into one piece keeps its sentences",
+			turn:   "Да. " + long1,
+			pieces: []string{"Да.", long1},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := speechText(tc.turn)
+			if Sentences(text)[0] != "Да." {
+				t.Fatalf("sentences %q", Sentences(text))
+			}
+			fake := newRenderFakeTTS()
+			fake.takes[text] = []renderTake{{heard: "-"}}
+			r := NewRenderer(fake, renderShow, renderLogger(), WithTranscriber(&renderFakeSTT{tts: fake}))
+
+			pcm, _, st, err := r.RenderWithStats(context.Background(), oneTurn(tc.turn))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Resplit != 1 || st.Requests != chunkAttempts+len(tc.pieces) || st.DroppedChunks != 0 {
+				t.Errorf("stats %+v", st)
+			}
+			var want []int
+			for _, p := range tc.pieces {
+				if got := fake.callsFor(p); got != 1 {
+					t.Errorf("piece %q sent %d times, want 1", p, got)
+				}
+				want = append(want, renderSpeechMs(utf8.RuneCountInString(p)))
+			}
+			if !slices.Contains(tc.pieces, "Да.") && fake.callsFor("Да.") != 0 {
+				t.Error("«Да.» was sent to TTS on its own")
+			}
+			if tones, _, _, _ := renderRuns(pcm); fmt.Sprint(tones) != fmt.Sprint(want) {
+				t.Errorf("tones %v, want %v", tones, want)
+			}
+		})
+	}
+}
+
+func TestRenderResplitFallsBackToTheWholeTake(t *testing.T) {
+	text := speechText(resplitTurn)
+	sents := Sentences(text)
+	wholeMs := renderSpeechMs(utf8.RuneCountInString(text))
+	cases := []struct {
+		name  string
+		takes map[string][]renderTake
+		qa    bool
+		// want: the whole take (one tone of wholeMs), or the pieces kept
+		// with the middle sentence dropped.
+		whole    bool
+		wholeMs  int
+		leastBad int
+	}{
+		{
+			name: "a complete take rejected for a hum beats losing a sentence",
+			takes: map[string][]renderTake{
+				text:     {{lateStart: 1.5}},
+				sents[0]: {{kind: "slow"}}, // kept as least-bad, then not needed
+				sents[1]: {{kind: "runaway"}},
+			},
+			qa: true, whole: true, wholeMs: wholeMs, leastBad: 1,
+		},
+		{
+			name: "without QA any complete whole take beats losing a sentence",
+			takes: map[string][]renderTake{
+				text:     {{kind: "slow"}},
+				sents[1]: {{kind: "runaway"}},
+			},
+			whole: true, wholeMs: round10(utf8.RuneCountInString(text) * 1000 / 8), leastBad: 1,
+		},
+		{
+			// Half the content words heard is acceptable on its own, but the
+			// pieces saved two thirds of the text.
+			name: "a whole take heard less than the pieces saved is not kept",
+			takes: map[string][]renderTake{
+				text:     {{heard: "предложение компилятор сборку"}},
+				sents[1]: {{kind: "runaway"}},
+			},
+			qa: true,
+		},
+		{
+			name: "an unusable whole take is not kept",
+			takes: map[string][]renderTake{
+				text:     {{kind: "runaway"}},
+				sents[1]: {{kind: "runaway"}},
+			},
+			qa: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newRenderFakeTTS()
+			fake.takes = tc.takes
+			var opts []RendererOption
+			if tc.qa {
+				opts = append(opts, WithTranscriber(&renderFakeSTT{tts: fake}))
+			}
+			// 24 good turns around it keep a single drop inside the budget.
+			script, _ := manyTurns(24)
+			script.Segments[0].Turns = append(script.Segments[0].Turns, Turn{Host: 0, Text: resplitTurn})
+			r := NewRenderer(fake, renderShow, renderLogger(), opts...)
+
+			pcm, _, st, err := r.RenderWithStats(context.Background(), script)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fake.callsFor(sents[1]); st.Resplit != 1 || got != sentenceAttempts {
+				t.Errorf("resplit %d, the lost sentence tried %d times", st.Resplit, got)
+			}
+			tones, _, _, _ := renderRuns(pcm)
+			tones = tones[24:]
+			if tc.whole {
+				if fmt.Sprint(tones) != fmt.Sprint([]int{tc.wholeMs}) {
+					t.Errorf("tones %v, want the whole take [%d]", tones, tc.wholeMs)
+				}
+				if st.LeastBad != tc.leastBad || st.DroppedChunks != 0 || st.DroppedPieces != 0 || st.DroppedRunes != 0 {
+					t.Errorf("least-bad %d, dropped chunks %d pieces %d runes %d; want %d, 0, 0, 0",
+						st.LeastBad, st.DroppedChunks, st.DroppedPieces, st.DroppedRunes, tc.leastBad)
+				}
+				return
+			}
+			want := []int{renderSpeechMs(utf8.RuneCountInString(sents[0])), renderSpeechMs(utf8.RuneCountInString(sents[2]))}
+			if fmt.Sprint(tones) != fmt.Sprint(want) {
+				t.Errorf("tones %v, want the first and last sentences %v", tones, want)
+			}
+			if st.LeastBad != 0 || st.DroppedChunks != 1 || st.DroppedPieces != 1 || st.DroppedRunes != utf8.RuneCountInString(sents[1]) {
+				t.Errorf("least-bad %d, dropped chunks %d pieces %d runes %d", st.LeastBad, st.DroppedChunks, st.DroppedPieces, st.DroppedRunes)
+			}
+		})
 	}
 }
 
@@ -719,6 +878,72 @@ func TestRenderPlanErrors(t *testing.T) {
 	cancel()
 	if _, _, err := r.Render(ctx, oneTurn(renderSentence)); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled render: %v", err)
+	}
+}
+
+// voicedTTS is a Speaker with the TTS client's voices list.
+type voicedTTS struct {
+	*renderFakeTTS
+	voices []string
+	err    error
+	calls  int
+}
+
+func (v *voicedTTS) Voices(ctx context.Context) ([]string, error) {
+	v.calls++
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("tts voices: %w", err)
+	}
+	return v.voices, v.err
+}
+
+func TestRendererPreflight(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := []struct {
+		name    string
+		sp      Speaker
+		ctx     context.Context
+		is      error  // the error must wrap this
+		errText string // or contain this; neither = no error
+	}{
+		{name: "both voices offered", sp: &voicedTTS{voices: []string{"aiden", "default", "vivian"}}},
+		{name: "names match in any case", sp: &voicedTTS{voices: []string{"Aiden", "VIVIAN"}}},
+		{
+			name: "service down",
+			sp:   &voicedTTS{err: fmt.Errorf("tts voices: %w: connection refused", tts.ErrUnavailable)},
+			is:   tts.ErrUnavailable,
+		},
+		{name: "a voice is missing", sp: &voicedTTS{voices: []string{"aiden", "ryan"}}, errText: `voice "vivian" of host Марина`},
+		{
+			name: "an endpoint quirk does not block the episode",
+			sp:   &voicedTTS{err: fmt.Errorf("tts voices: %w", &tts.APIError{StatusCode: 404, Message: "Not Found"})},
+		},
+		{name: "an odd body does not block the episode", sp: &voicedTTS{err: errors.New("tts voices: decode: unexpected EOF")}},
+		{name: "an empty list is not checked", sp: &voicedTTS{voices: []string{}}},
+		{name: "a speaker without a voices list", sp: newRenderFakeTTS()},
+		{name: "cancelled", sp: &voicedTTS{voices: []string{"aiden", "vivian"}}, ctx: cancelled, is: context.Canceled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := tc.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			err := NewRenderer(tc.sp, renderShow, renderLogger()).Preflight(ctx)
+			switch {
+			case tc.is != nil:
+				if !errors.Is(err, tc.is) {
+					t.Errorf("err = %v, want %v", err, tc.is)
+				}
+			case tc.errText != "":
+				if err == nil || !strings.Contains(err.Error(), tc.errText) {
+					t.Errorf("err = %v, want one naming %s", err, tc.errText)
+				}
+			case err != nil:
+				t.Errorf("err = %v, want none", err)
+			}
+		})
 	}
 }
 

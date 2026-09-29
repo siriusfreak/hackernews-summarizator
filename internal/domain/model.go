@@ -63,6 +63,10 @@ type Podcast struct {
 	Script        string
 	TelegramMsgID int64
 	UpdatedAt     time.Time
+	// Claim is the fencing token of the worker's claim on the job; every
+	// claim issues a higher one, so a write carrying an older token comes
+	// from a worker whose lease ran out and is refused.
+	Claim int64
 }
 
 // DigestRef is a neighbour link in the archive (previous / next digest).

@@ -99,7 +99,7 @@ B: Ладно, давай начнём с подписок.`
 
 	fakeSection1 = `A: Начнём с подписок. Компания OpenAI урезала лимиты подписки вдвое.
 B: Именно. Лимиты стали меньше, а цена осталась той же.
-A: Да, и комментаторы этим очень недовольны.
+A: Согласен, и комментаторы этим очень недовольны.
 B: В 2026 году такое уже было, честно говоря.
 A: Возможно, но в источнике про это ничего не сказано.
 B: Справедливо, не будем придумывать лишнего.
@@ -120,7 +120,7 @@ B: То есть регуляторы пока молчат?
 A: Именно. Ответа от регуляторов пока нет, и это главное.
 B: Тогда и выводы делать рано, подождём их реакции.
 A: Текст выпуска со ссылками на все источники есть на сайте и в нашем телеграм-канале.
-B: Спасибо, что слушали, до новых встреч.
+B: Спасибо, что слушали, и до встречи через неделю.
 B: Пока, Марина.`
 )
 
@@ -232,30 +232,33 @@ func TestWritePipeline(t *testing.T) {
 		t.Errorf("script starts %.60q", text)
 	}
 	for _, want := range []string{
-		"Олег: Звучит как обычный рабочий понедельник.",          // Cyrillic Б label
-		"Начнём с подписок. Компания Опен Эй Ай урезала",         // dictionary, not a fix call
-		"Олег: Лимиты стали меньше, а цена осталась той же.",     // «Именно.» trimmed
-		"В две тысячи двадцать шестом году такое уже было",       // digit fixed
-		"Марина: Это важно. Посмотрим, что будет дальше.",        // unsupported sentence dropped
-		"Олег: То есть регуляторы пока молчат, да?",              // confirmation marked
-		"Марина: Ответа от регуляторов пока нет, и это главное.", // «Именно.» trimmed
-		"Олег: До встречи, Марина, и спасибо за беседу.",         // too short, fixed
+		"Олег: Звучит как обычный рабочий понедельник.",           // Cyrillic Б label
+		"Начнём с подписок. Компания Опен Эй Ай урезала",          // dictionary, not a fix call
+		"Олег: Лимиты стали меньше, а цена осталась той же.",      // «Именно.» trimmed
+		"В две тысячи двадцать шестом году такое уже было",        // digit fixed
+		"Марина: Это важно. Посмотрим, что будет дальше.",         // unsupported sentence dropped
+		"Олег: То есть регуляторы пока молчат, да?",               // confirmation marked
+		"Марина: Ответа от регуляторов пока нет, и это главное.",  // «Именно.» trimmed
+		"Марина: Согласна, и комментаторы этим очень недовольны.", // host A's gender
+		"Олег: Спасибо, что слушали, и до завтрашнего утра.",      // invented cadence replaced
+		"Олег: Пока, Марина, до завтрашнего утра.",                // bare goodbye extended, no fix call
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("script lacks %q", want)
 		}
 	}
-	for _, bad := range []string{"Гартнера", "OpenAI", "2026", "И что говорят пользователи", "Именно."} {
+	for _, bad := range []string{"Гартнера", "OpenAI", "2026", "И что говорят пользователи", "Именно.", "через неделю", "беседу"} {
 		if strings.Contains(text, bad) {
 			t.Errorf("script still contains %q", bad)
 		}
 	}
 
+	// No glossary call: the only Latin name (OpenAI) is in the dictionary.
 	want := WriteStats{
-		WriterCalls: 5 + 4, Regenerated: 1, BrandsReplaced: 1, GateTurns: 2,
+		WriterCalls: 5 + 3, Regenerated: 1, BrandsReplaced: 1, GateTurns: 1,
 		JudgeFlags: 1, JudgeDropped: 1, JudgeUnchecked: 1,
-		FixLines: 3, FixApplied: 2, FixRejected: 2, SentenceDrops: 1,
-		OpenersTrimmed: 2, QuestionsMarked: 1,
+		FixLines: 2, FixApplied: 1, FixRejected: 2, SentenceDrops: 1,
+		OpenersTrimmed: 2, QuestionsMarked: 1, GoodbyesLonger: 1, FarewellsFixed: 1, GenderFixed: 1,
 	}
 	got := st
 	got.Turns, got.Runes, got.Elapsed = 0, 0, 0
@@ -289,9 +292,16 @@ func TestWritePipeline(t *testing.T) {
 	if !strings.Contains(closing, DailyFraming.SignoffNote) || !strings.Contains(closing, "Стоит следить за ответом регуляторов.") {
 		t.Error("closing prompt lacks the sign-off note or the outro")
 	}
+	if !strings.Contains(closing, "by name with «до завтрашнего утра»") {
+		t.Error("the evening closing prompt lacks the farewell")
+	}
+	if !strings.Contains(sec1[1], "NAMES: the SOURCE spells these names the way the listener must hear them; write them exactly so, declined as usual: Опен Эй Ай.") ||
+		strings.Contains(sec2, "NAMES:") {
+		t.Error("NAMES must list the dictionary names of the part, and only of the part")
+	}
 	fixes := writer.promptsContaining("LINES TO REWRITE:")
-	if len(fixes) != 4 {
-		t.Errorf("fix calls = %d, want 4 (3 segments, then 1 retry)", len(fixes))
+	if len(fixes) != 3 {
+		t.Errorf("fix calls = %d, want 3 (2 segments, then 1 retry)", len(fixes))
 	}
 	for _, p := range fixes {
 		if !strings.Contains(p, "1. Пиши только кириллицей.") || strings.Contains(p, "{{") {
@@ -388,5 +398,116 @@ func TestCompleteTextTakesLastPartAndFinish(t *testing.T) {
 	empty := &scriptFakeLLM{reply: func(string) (string, genai.FinishReason, error) { return " ", "", nil }}
 	if _, _, err := completeText(context.Background(), empty, "вопрос"); err == nil {
 		t.Error("blank answer accepted")
+	}
+}
+
+// A rewrite refused for a speech gate is sent back with the reason: without
+// it round 2 repeated the same prompt and got the same «С У З Е».
+func TestFixRoundTwoHearsWhyARewriteWasRefused(t *testing.T) {
+	var prompts []string
+	writer := &scriptFakeLLM{name: "writer", reply: func(p string) (string, genai.FinishReason, error) {
+		prompts = append(prompts, p)
+		n := scriptLineOf(p, "openSUSE")
+		if len(prompts) == 1 {
+			return fmt.Sprintf("%d|Опен С У З Е и Федора отсеяли из-за привязки к С У З Е.", n), genai.FinishReasonStop, nil
+		}
+		return fmt.Sprintf("%d|Опен Сузе и Федору отсеяли из-за привязки к Сузе.", n), genai.FinishReasonStop, nil
+	}}
+	w := NewWriter(writer, nil, scriptTestShow, "Russian", scriptTestLogger())
+	segs := []Segment{{Turns: []Turn{
+		{0, "Дальше про Нидерланды и их суверенный стек."},
+		{1, "openSUSE и Fedora отсеяли из-за привязки к SUSE."},
+	}}}
+	probs := collectProblems(segs, nil)
+	var st WriteStats
+	segs = w.fixScript(context.Background(), "источник", newEpisodeNames(nil), segs, probs, &st)
+	if len(prompts) != 2 {
+		t.Fatalf("fix calls = %d", len(prompts))
+	}
+	if strings.Contains(prompts[0], "was refused") ||
+		!strings.Contains(prompts[1], "your previous rewrite «Опен С У З Е и Федора отсеяли из-за привязки к С У З Е.» was refused: an acronym or name written with single Cyrillic letters («С У З Е»)") {
+		t.Errorf("round 2 prompt lacks the refusal:\n%s", prompts[1][strings.Index(prompts[1], "LINES TO REWRITE:"):])
+	}
+	if got := segs[0].Turns[1].Text; got != "Опен Сузе и Федору отсеяли из-за привязки к Сузе." || st.FixApplied != 1 || st.FixRejected != 1 {
+		t.Errorf("line = %q, stats %+v", got, st)
+	}
+}
+
+func TestWriteSegmentRefusesARunawayAnswer(t *testing.T) {
+	long := strings.Repeat("A: Это очень длинная реплика, которая повторяется снова и снова без конца.\nB: И ещё одна такая же реплика, которую никто не просил писать.\n", 60)
+	attempts := 0
+	writer := &scriptFakeLLM{name: "writer", reply: func(p string) (string, genai.FinishReason, error) {
+		if strings.Contains(p, "topic 1 of 2") {
+			if attempts++; attempts == 1 {
+				return long, genai.FinishReasonStop, nil // the first attempt only
+			}
+		}
+		sc := &scriptScenario{judgeCalls: map[string]int{}, section1Calls: 1}
+		return sc.writer(p)
+	}}
+	w := NewWriter(writer, nil, scriptTestShow, "Russian", scriptTestLogger())
+	_, st, err := w.WriteWithStats(context.Background(), scriptTestDigest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Regenerated != 1 || st.Runes > 3000 {
+		t.Errorf("a runaway segment must be regenerated: %+v", st)
+	}
+
+	// Still too long after the retry: an error, not "the best we have".
+	writer = &scriptFakeLLM{name: "writer", reply: func(p string) (string, genai.FinishReason, error) {
+		if strings.Contains(p, "topic 1 of 2") {
+			return long, genai.FinishReasonStop, nil
+		}
+		sc := &scriptScenario{judgeCalls: map[string]int{}}
+		return sc.writer(p)
+	}}
+	w = NewWriter(writer, nil, scriptTestShow, "Russian", scriptTestLogger())
+	if _, _, err := w.WriteWithStats(context.Background(), scriptTestDigest()); err == nil || !strings.Contains(err.Error(), "ceiling") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// Leaked planning text parses into turns but fails the gates nearly
+// everywhere (the GLM fallback: 88 of 92 turns): no episode is made of it.
+func TestWriteRefusesAScriptThatIsMostlyGateFailures(t *testing.T) {
+	garbage := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, "%s: greeting, then the intro (two short turns, A speaks first) number %d.\n", []string{"A", "B"}[i%2], i)
+		}
+		return b.String()
+	}
+	writer := &scriptFakeLLM{name: "writer", reply: func(p string) (string, genai.FinishReason, error) {
+		if strings.HasPrefix(p, "Below is part of the script") {
+			return "", "", errors.New("fixer down")
+		}
+		return garbage(12), genai.FinishReasonStop, nil
+	}}
+	w := NewWriter(writer, nil, scriptTestShow, "Russian", scriptTestLogger())
+	_, st, err := w.WriteWithStats(context.Background(), scriptTestDigest())
+	if err == nil || !strings.Contains(err.Error(), "still fail a speech gate") {
+		t.Errorf("err = %v, stats %+v", err, st)
+	}
+}
+
+func TestWithRefusal(t *testing.T) {
+	ps := []lineProblem{{msg: "contains Latin letters (Enterprise)"}}
+	cases := []struct{ reason, rewrite, want string }{
+		{"content lost (kept 0.57)", "Дотс доступны на корпоративном тарифе.", "it dropped part of the line"},
+		{"collapsed (10 of 80 runes)", "Коротко.", "it dropped part of the line"},
+		{"grew (400 runes from 40)", "Очень длинно.", "much longer"},
+		{"unchanged", "То же самое.", "did not change"},
+		{rejectGatesPrefix + gateLetters, "Опен С У З Е и Федора.", "single Cyrillic letters"},
+	}
+	for _, tc := range cases {
+		got := withRefusal(ps, tc.rewrite, tc.reason)
+		if len(got) != 2 || got[0] != ps[0] || !strings.Contains(got[1].msg, "your previous rewrite «"+tc.rewrite+"» was refused: ") ||
+			!strings.Contains(got[1].msg, tc.want) || got[1].quote != "" {
+			t.Errorf("%s: %+v", tc.reason, got)
+		}
+	}
+	if got := withRefusal(ps, " ", "missing"); len(got) != 1 {
+		t.Errorf("a missing rewrite has nothing to refuse: %+v", got)
 	}
 }

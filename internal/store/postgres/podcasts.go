@@ -92,10 +92,58 @@ func (s *Store) PodcastQueue(ctx context.Context, since time.Time, announceGrace
 	return out, nil
 }
 
-// SavePodcast implements store.PodcastStore: it upserts the row by digest id.
-// Every column is overwritten, so the caller passes the full state it wants
-// (the worker always holds the whole row it read from the queue).
-func (s *Store) SavePodcast(ctx context.Context, p domain.Podcast, nextAttemptAt time.Time) error {
+// podcastCols is the full podcast row as ClaimPodcast returns it.
+const podcastCols = `digest_id, status, attempts, last_error, file_name, duration_sec, size_bytes,
+	script, tg_message_id, updated_at, claim`
+
+// ClaimPodcast implements store.PodcastStore in one statement, so the check
+// that the job is due and the claim cannot be split by another replica's:
+// the UPDATE takes an existing due row (a concurrent UPDATE waits for the row
+// lock, then re-checks next_attempt_at, finds it moved and skips), the INSERT
+// creates a missing one (a concurrent INSERT hits the conflict and does
+// nothing). A row exists or not, so at most one of the two returns it. The
+// lease is added to the database clock, the one the queue compares against.
+func (s *Store) ClaimPodcast(ctx context.Context, digestID int64, lease time.Duration) (domain.Podcast, bool, error) {
+	secs := max(lease, 0).Seconds()
+	row := s.pool.QueryRow(ctx,
+		`WITH upd AS (
+		      UPDATE podcasts
+		         SET next_attempt_at = NOW() + make_interval(secs => $2::double precision),
+		             claim = claim + 1,
+		             updated_at = NOW()
+		       WHERE digest_id = $1 AND status = ANY($3) AND next_attempt_at <= NOW()
+		   RETURNING `+podcastCols+`
+		 ), ins AS (
+		      INSERT INTO podcasts (digest_id, status, next_attempt_at, claim)
+		      VALUES ($1, $4, NOW() + make_interval(secs => $2::double precision), 1)
+		      ON CONFLICT (digest_id) DO NOTHING
+		   RETURNING `+podcastCols+`
+		 )
+		 SELECT `+podcastCols+` FROM upd
+		  UNION ALL
+		 SELECT `+podcastCols+` FROM ins`,
+		digestID, secs, []string{domain.PodcastPending, domain.PodcastRendered}, domain.PodcastPending,
+	)
+	var p domain.Podcast
+	var tgMsg *int64
+	err := row.Scan(&p.DigestID, &p.Status, &p.Attempts, &p.LastError, &p.FileName, &p.DurationSec,
+		&p.SizeBytes, &p.Script, &tgMsg, &p.UpdatedAt, &p.Claim)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Podcast{}, false, nil
+	}
+	if err != nil {
+		return domain.Podcast{}, false, fmt.Errorf("claim podcast %d: %w", digestID, err)
+	}
+	if tgMsg != nil {
+		p.TelegramMsgID = *tgMsg
+	}
+	return p, true, nil
+}
+
+// SavePodcast implements store.PodcastStore. Every column is overwritten, so
+// the caller passes the full state it wants (the worker holds the whole row
+// ClaimPodcast returned). The row always exists: only a claim creates it.
+func (s *Store) SavePodcast(ctx context.Context, p domain.Podcast, retryIn time.Duration) error {
 	status := p.Status
 	if status == "" {
 		status = domain.PodcastPending
@@ -106,32 +154,30 @@ func (s *Store) SavePodcast(ctx context.Context, p domain.Podcast, nextAttemptAt
 		return fmt.Errorf("save podcast %d: unknown status %q", p.DigestID, status)
 	}
 
-	var next any // NULL = now, on the database clock
-	if !nextAttemptAt.IsZero() {
-		next = nextAttemptAt
-	}
-
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO podcasts (digest_id, status, attempts, last_error, file_name, duration_sec,
-		                       size_bytes, script, tg_message_id, next_attempt_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9::bigint, 0),
-		         COALESCE($10::timestamptz, NOW()), NOW())
-		 ON CONFLICT (digest_id) DO UPDATE SET
-		     status          = EXCLUDED.status,
-		     attempts        = EXCLUDED.attempts,
-		     last_error      = EXCLUDED.last_error,
-		     file_name       = EXCLUDED.file_name,
-		     duration_sec    = EXCLUDED.duration_sec,
-		     size_bytes      = EXCLUDED.size_bytes,
-		     script          = EXCLUDED.script,
-		     tg_message_id   = EXCLUDED.tg_message_id,
-		     next_attempt_at = EXCLUDED.next_attempt_at,
-		     updated_at      = NOW()`,
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE podcasts SET
+		     status          = $2,
+		     attempts        = $3,
+		     last_error      = $4,
+		     file_name       = $5,
+		     duration_sec    = $6,
+		     size_bytes      = $7,
+		     script          = $8,
+		     tg_message_id   = NULLIF($9::bigint, 0),
+		     next_attempt_at = NOW() + make_interval(secs => $10::double precision),
+		     updated_at      = NOW()
+		  WHERE digest_id = $1
+		    AND status <> $12
+		    AND (claim = $11 OR $2::text = $12)`,
 		p.DigestID, status, p.Attempts, pgText(truncateRunes(p.LastError, maxLastErrorRunes)),
-		p.FileName, p.DurationSec, p.SizeBytes, pgText(p.Script), p.TelegramMsgID, next,
+		p.FileName, p.DurationSec, p.SizeBytes, pgText(p.Script), p.TelegramMsgID,
+		max(retryIn, 0).Seconds(), p.Claim, domain.PodcastPublished,
 	)
 	if err != nil {
 		return fmt.Errorf("save podcast %d: %w", p.DigestID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("save podcast %d (%s): %w", p.DigestID, status, store.ErrNotClaimed)
 	}
 	return nil
 }

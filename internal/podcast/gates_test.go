@@ -14,6 +14,8 @@ func TestHardViolations(t *testing.T) {
 		{"Это совершенно нормальная реплика ведущей.", nil},
 		{"Через API и VPN, на SSD и USB, в HTML, а ещё GPT шесть.", nil},
 		{"Модель GPT-шесть вышла вчера вечером.", nil},
+		{"Модели GPT-6 Сол и GPT-5.6 вышли вчера.", []string{gateDigit}},
+		{"Алгоритм Нео Фейс M40 никого не нашёл.", []string{gateDigit, gateLatin}},
 		{"В 2026 году всё изменилось окончательно.", []string{gateDigit}},
 		{"Компания OpenAI выпустила новую модель.", []string{gateLatin}},
 		{"Выросло на пятьдесят % за один квартал.", []string{gateSymbol}},
@@ -33,6 +35,21 @@ func TestHardViolations(t *testing.T) {
 		{"У нас на работе такое тоже случалось.", []string{gateHearsay}},
 		{"Это слышали все, кто следил за новостями.", nil},
 		{"Модель выдала 剔除 посреди русского слова.", []string{gateForeign}},
+		// Rewrites the fix pass accepted on the real 2026-09-29-2 digest.
+		{"Опен С У З Е и Федора отсеяли из-за привязки к С У З Е.", []string{gateLetters}},
+		{"Суверенный стек на Никс О С уже в пилотах.", []string{gateLetters}},
+		{"Да, мак О С двадцать семь набита багами.", []string{gateLetters}},
+		{"При валовом доходе восемь и семь миллиардов долларов.", []string{gateNumPair}},
+		{"Сол теперь стоит два и десять долларов за миллион токенов.", []string{gateNumPair}},
+		// Rule 2's own letter names and ordinary Russian stay clean.
+		{"Литография И Ю Ви стоит дорого, говорит И Эф Эф.", nil},
+		{"В И Эф Эф считают, что этого мало.", nil},
+		{"Прошивка Ю И Эф Ай снова ломается.", nil},
+		{"Переход с Ай О Эс на Мак О Эс и Ай Би Эм.", nil},
+		{"Закрепят двадцать икс как маркетинговый ярлык.", nil},
+		{"Это было в двадцать пятом и двадцать шестом годах.", nil},
+		{"Восемь и семь десятых миллиарда долларов за год.", nil},
+		{"Два доллара и десять долларов за миллион токенов.", nil},
 	}
 	for _, tc := range cases {
 		got := hardViolations(tc.text)
@@ -88,9 +105,39 @@ func TestGateMessageNamesLatinWords(t *testing.T) {
 	if !strings.Contains(msg, "(Dots, DraftKings)") || strings.Contains(msg, "%s") {
 		t.Errorf("latin message = %q", msg)
 	}
+	msg = gateMessage(gateLetters, "Алгоритм Нео Фейс М сорок и Опен С У З Е.")
+	if !strings.Contains(msg, "(«С У З Е», «Фейс М»)") || strings.Contains(msg, "%s") {
+		t.Errorf("letters message = %q", msg)
+	}
 	for code := range gateMessages {
 		if gateMessage(code, "текст") == "" {
 			t.Errorf("no message for %s", code)
+		}
+	}
+}
+
+// The spelled-letters gate over every script the project has produced: the
+// real e2e episode's accepted rewrites are caught, and nothing else in it is.
+func TestSpelledLettersOnTheRealEpisode(t *testing.T) {
+	bad := []string{
+		"Нидерланды запустили программу Да ВО, суверенный стек на Никс О С.",
+		"Опен С У З Е и Федора отсеяли из-за коммерческой привязки к С У З Е и Ай Би Эм.",
+		"Это как перейти с Ай О С двадцать шесть на Ай О С двадцать семь.",
+	}
+	for _, text := range bad {
+		if !spelledLetters(text) {
+			t.Errorf("not flagged: %q", text)
+		}
+	}
+	for _, text := range []string{
+		"Колумнист Инк Джейсон Атен при установке явно отклонил доступ к сообщениям.",
+		"Олег, как думаешь, это просто баг или принцип такой?",
+		"Защитники Гугл говорят, что формально обещание не сломано.",
+		"А под конец Гугл хоронит свою операционную систему.",
+		"И вот тут подвох: И Эф Эф говорит, что используются только данные самой платформы.",
+	} {
+		if spelledLetters(text) {
+			t.Errorf("flagged: %q", text)
 		}
 	}
 }

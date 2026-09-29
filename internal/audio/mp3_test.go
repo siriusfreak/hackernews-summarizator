@@ -9,9 +9,11 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,12 +21,12 @@ import (
 )
 
 func TestMP3ArgsWithCover(t *testing.T) {
-	args := mp3Args(24000, Tags{Title: "Выпуск", Artist: "Шоу", Date: "2026-09-29"}, "/tmp/c.jpg", "/out/x.mp3.tmp")
+	args := mp3Args(24000, Tags{Title: "Выпуск", Artist: "Шоу", Date: "2026-09-29"}, "/tmp/c.jpg", "/out/x.mp3.tmp", 0)
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
 		"-f s16le -ar 24000 -ac 1 -i pipe:0 -i /tmp/c.jpg",
 		"-map 0:a:0 -map 1:v:0",
-		"-filter:a loudnorm=I=-16:TP=-1.5:LRA=11 -ar 44100 -ac 1 -c:a libmp3lame -b:a 64k",
+		"-filter:a loudnorm=I=-15.7:TP=-3:LRA=11 -ar 44100 -ac 1 -c:a libmp3lame -b:a 64k",
 		"-c:v copy -disposition:v:0 attached_pic",
 		"-id3v2_version 3 -write_id3v1 0",
 		"-metadata title=Выпуск",
@@ -50,7 +52,7 @@ func TestMP3ArgsWithCover(t *testing.T) {
 }
 
 func TestMP3ArgsWithoutCover(t *testing.T) {
-	args := mp3Args(24000, Tags{Title: "x"}, "", "out.mp3")
+	args := mp3Args(24000, Tags{Title: "x"}, "", "out.mp3", 0)
 	joined := strings.Join(args, " ")
 	if n := strings.Count(joined, "-i "); n != 1 {
 		t.Errorf("%d inputs, want only the PCM pipe:\n%s", n, joined)
@@ -59,6 +61,13 @@ func TestMP3ArgsWithoutCover(t *testing.T) {
 		if strings.Contains(joined, unwanted) {
 			t.Errorf("args without a cover contain %q:\n%s", unwanted, joined)
 		}
+	}
+}
+
+func TestMP3ArgsTrimComesAfterLoudnorm(t *testing.T) {
+	joined := strings.Join(mp3Args(24000, Tags{}, "", "out.mp3", -0.6000000000000001), " ")
+	if !strings.Contains(joined, "-filter:a loudnorm=I=-15.7:TP=-3:LRA=11,volume=-0.60dB -ar 44100") {
+		t.Errorf("args lack the trim after loudnorm:\n%s", joined)
 	}
 }
 
@@ -223,6 +232,129 @@ func TestEncodeMP3WithTagsAndCover(t *testing.T) {
 			t.Errorf("tag %s = %q, want %q", k, got, want)
 		}
 	}
+}
+
+// TestEncodeMP3LeavesTruePeakHeadroom guards the limiter's ceiling: the
+// finished file must be under MaxTruePeak, and on this signal in one encode.
+// libmp3lame at 64k overshoots loudnorm's TP: here TP=-1.5 ends at -1.3 dBTP
+// and TP=-2 at -1.2, which would cost a second encode, while TP=-3 lands at
+// -2.3.
+func TestEncodeMP3LeavesTruePeakHeadroom(t *testing.T) {
+	needFFmpeg(t)
+	dst := filepath.Join(t.TempDir(), "peak.mp3")
+	st, err := EncodeMP3WithStats(context.Background(), voicedSpeech(60, 2), sr, Tags{}, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := truePeak(t, dst)
+	if tp > MaxTruePeak {
+		t.Errorf("true peak %.1f dBTP, want at most %.1f", tp, MaxTruePeak)
+	}
+	if !st.Measured || math.Abs(st.TruePeak-tp) > 0.05 || st.Encodes != 1 || st.Trim != 0 {
+		t.Errorf("stats %+v (meter reads %.1f); want one untrimmed encode", st, tp)
+	}
+}
+
+func TestEncodeMP3TrimsAPeakOverTheCeiling(t *testing.T) {
+	needFFmpeg(t)
+	// The signal lands at -2.3 dBTP; a lower ceiling forces the re-encode.
+	defer func(c float64) { truePeakCeiling = c }(truePeakCeiling)
+	truePeakCeiling = -2.8
+
+	dst := filepath.Join(t.TempDir(), "peak.mp3")
+	st, err := EncodeMP3WithStats(context.Background(), voicedSpeech(60, 2), sr, Tags{}, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := truePeak(t, dst)
+	if st.Encodes < 2 || st.Trim > -trimMargin || !st.Measured || math.Abs(st.TruePeak-tp) > 0.05 {
+		t.Fatalf("stats %+v (meter reads %.1f); want a trimmed re-encode", st, tp)
+	}
+	if tp > truePeakCeiling && st.Encodes < maxEncodes {
+		t.Errorf("stopped at %.1f dBTP after %d encodes, over the %.1f ceiling", tp, st.Encodes, truePeakCeiling)
+	}
+	if d, _ := strconv.ParseFloat(ffprobe(t, dst).Format.Duration, 64); math.Abs(d-60) > 5 {
+		t.Errorf("re-encoded file lasts %.1f s", d)
+	}
+}
+
+func TestMeasureTruePeakFailsOnANonAudioFile(t *testing.T) {
+	needFFmpeg(t)
+	ffmpeg, _ := exec.LookPath("ffmpeg")
+	path := filepath.Join(t.TempDir(), "x.mp3")
+	if err := os.WriteFile(path, []byte("not audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := measureTruePeak(context.Background(), ffmpeg, path); err == nil {
+		t.Error("measured a file that is not audio")
+	}
+}
+
+// voicedSpeech is a deterministic stand-in for a rendered episode: chunks of a
+// glottal pulse train (100–220 Hz, with vibrato) through two formant
+// resonators under a syllable-rate envelope, each chunk levelled the way the
+// renderer levels a TTS chunk, with pauses between them. A pulse train has
+// the crest factor and the high harmonics of voiced speech, which is what
+// makes the encoder overshoot; a sine like speechLike's does not.
+func voicedSpeech(seconds int, seed uint64) []int16 {
+	rng := rand.New(rand.NewPCG(seed, 1))
+	var out []int16
+	for len(out) < seconds*sr {
+		chunk := make([]float64, sr*(3+rng.IntN(6)))
+		f0 := 100 + 120*rng.Float64()
+		var res [2]struct{ c1, c2, y1, y2 float64 }
+		for k, f := range []float64{500 + 400*rng.Float64(), 1200 + 1000*rng.Float64()} {
+			r := 0.97 - 0.02*float64(k)
+			res[k].c1, res[k].c2 = 2*r*math.Cos(2*math.Pi*f/sr), -r*r
+		}
+		phase, peak := 0.0, 0.0
+		for i := range chunk {
+			tt := float64(i) / sr
+			phase += f0 * (1 + 0.15*math.Sin(2*math.Pi*0.7*tt)) / sr
+			x := 0.0
+			if phase >= 1 {
+				phase, x = phase-1, 1
+			}
+			v := 0.0
+			for k := range res {
+				y := x + res[k].c1*res[k].y1 + res[k].c2*res[k].y2
+				res[k].y2, res[k].y1 = res[k].y1, y
+				v += y / float64(k+1)
+			}
+			chunk[i] = math.Max(0, math.Sin(2*math.Pi*4.5*tt)) * v
+			peak = math.Max(peak, math.Abs(chunk[i]))
+		}
+		pcm := make([]int16, len(chunk))
+		for i, v := range chunk {
+			pcm[i] = clip16(v / peak * 20000)
+		}
+		out = append(out, Level(pcm, LevelTargetDBFS, LevelPeakCeilingDBFS)...)
+		out = append(out, Silence(sr, 300+rng.IntN(900))...)
+	}
+	return out
+}
+
+// meterSummaryRe reads the true peak from the whole ebur128 summary. It is
+// the test's own reading, kept apart from measureTruePeak's.
+var meterSummaryRe = regexp.MustCompile(`(?s)Summary:.*True peak:\s+Peak:\s+(-?[0-9.]+|-inf) dBFS`)
+
+// truePeak measures a file's true peak (dBTP) with ffmpeg's EBU R128 meter.
+func truePeak(t *testing.T, path string) float64 {
+	t.Helper()
+	out, err := exec.Command("ffmpeg", "-hide_banner", "-nostats", "-i", path,
+		"-filter_complex", "ebur128=peak=true", "-f", "null", "-").CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffmpeg ebur128: %v\n%s", err, out)
+	}
+	m := meterSummaryRe.FindSubmatch(out)
+	if m == nil {
+		t.Fatalf("no true peak in ffmpeg's summary:\n%s", out)
+	}
+	tp, err := strconv.ParseFloat(string(m[1]), 64)
+	if err != nil {
+		t.Fatalf("true peak %q: %v", m[1], err)
+	}
+	return tp
 }
 
 func TestEncodeMP3WithoutCover(t *testing.T) {

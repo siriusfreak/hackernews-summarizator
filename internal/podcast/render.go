@@ -123,6 +123,47 @@ func NewRenderer(sp Speaker, show Show, logger *slog.Logger, opts ...RendererOpt
 	return r
 }
 
+// voiceLister is the TTS service's cheap health check; *tts.Client
+// implements it (GET /audio/voices).
+type voiceLister interface {
+	Voices(ctx context.Context) ([]string, error)
+}
+
+// Preflight checks that the TTS service is up and offers both hosts' voices.
+// Produce runs it before writing the script, which costs ~2 minutes and ~15
+// LLM calls that a TTS pod still cold-starting (~6 min) would waste on every
+// worker attempt. An unreachable service wraps tts.ErrUnavailable. A voice
+// the server does not list is a configuration error the render would only
+// meet as a 400 on every chunk; names match case-insensitively, as the server
+// accepts «Vivian» for «vivian». Any other failure of the voices endpoint (a
+// 404, an odd body) is logged and let through: a quirk of that endpoint must
+// not block every episode. A Speaker with no voices list always passes.
+func (r *Renderer) Preflight(ctx context.Context) error {
+	vl, ok := r.speaker.(voiceLister)
+	if !ok {
+		return nil
+	}
+	voices, err := vl.Voices(ctx)
+	if err != nil {
+		if errors.Is(err, tts.ErrUnavailable) || ctx.Err() != nil {
+			return fmt.Errorf("tts preflight: %w", err)
+		}
+		r.logger.Warn("podcast: tts voices check failed, going on without it", "err", err)
+		return nil
+	}
+	if len(voices) == 0 {
+		r.logger.Warn("podcast: tts lists no voices, going on without the voice check")
+		return nil
+	}
+	for _, h := range r.show.Hosts {
+		if !slices.ContainsFunc(voices, func(v string) bool { return strings.EqualFold(v, h.Voice) }) {
+			return fmt.Errorf("tts preflight: voice %q of host %s is not offered by the TTS server (it has %s)",
+				h.Voice, h.Name, strings.Join(voices, ", "))
+		}
+	}
+	return nil
+}
+
 // RenderStats describes one render, for the per-podcast log line.
 type RenderStats struct {
 	Turns          int
@@ -151,20 +192,32 @@ func (r *Renderer) Render(ctx context.Context, s Script) (pcm []int16, sampleRat
 	return pcm, sampleRate, err
 }
 
-// errTooManyDrops ends a render whose drop budget is spent.
-var errTooManyDrops = errors.New("too many chunks dropped")
+// errTooManyDrops and errNothingToSay are the render failures the script
+// itself causes: a new script may render where this one could not, while
+// rendering it again would fail the same way (see scriptAtFault).
+var (
+	errTooManyDrops = errors.New("too many chunks dropped")
+	errNothingToSay = errors.New("render: the script has nothing to say")
+)
+
+// scriptAtFault reports whether a render error lies with the script rather
+// than with the services (the TTS down, the job out of time).
+func scriptAtFault(err error) bool {
+	return errors.Is(err, errTooManyDrops) || errors.Is(err, errNothingToSay)
+}
 
 // RenderWithStats is Render plus what happened on the way.
 //
 // Chunks are synthesized concurrently (4 TTS and 2 whisper requests at most)
 // and assembled in script order. A chunk is tried up to three times and the
 // first candidate that passes every check is kept; if none does, a chunk of
-// several sentences is re-rendered sentence by sentence, and a single
-// sentence falls back to its least-bad candidate if it is still intelligible,
-// else it is dropped. The render fails when more than 5% of the chunks lost
-// text, or at once when the TTS service is unavailable (the worker retries
-// the whole job later — a cold-starting pod outlasts any per-chunk retry).
-// Whisper failures never fail the render; they only skip QA.
+// several sentences is re-rendered sentence by sentence (see resplit), and a
+// single sentence falls back to its least-bad candidate if it is still
+// intelligible, else it is dropped. The render fails when more than 5% of the
+// chunks lost text, or at once when the TTS service is unavailable (the
+// worker retries the whole job later — a cold-starting pod outlasts any
+// per-chunk retry). Whisper failures never fail the render; they only skip
+// QA.
 func (r *Renderer) RenderWithStats(ctx context.Context, s Script) ([]int16, int, RenderStats, error) {
 	start := time.Now()
 	jobs, turns, err := r.plan(s)
@@ -272,7 +325,7 @@ func (r *Renderer) plan(s Script) ([]chunkJob, int, error) {
 		}
 	}
 	if len(jobs) == 0 {
-		return nil, turns, errors.New("render: the script has nothing to say")
+		return nil, turns, errNothingToSay
 	}
 	return jobs, turns, nil
 }
@@ -354,46 +407,112 @@ func (c candidate) acceptable() bool {
 // renderChunk renders one chunk into one or more levelled pieces (several
 // when it had to be re-split), or none when it was dropped.
 func (rn *renderRun) renderChunk(ctx context.Context, job chunkJob) ([][]int16, error) {
-	pcm, failed, err := rn.synthesize(ctx, job.text, job.voice, chunkAttempts)
+	pcm, whole, err := rn.synthesize(ctx, job.text, job.voice, chunkAttempts)
 	if err != nil {
 		return nil, err
 	}
 	if pcm != nil {
 		return [][]int16{level(pcm)}, nil
 	}
-
-	if sents := Sentences(job.text); len(sents) > 1 {
-		rn.update(func(s *RenderStats) { s.Resplit++ })
-		rn.r.logger.Info("podcast: chunk failed every attempt, re-rendering it sentence by sentence",
-			"sentences", len(sents), "reasons", reasonsOf(failed), "text", clip(job.text, 80))
-		var out [][]int16
-		lost := false
-		for _, sent := range sents {
-			pcm, failed, err := rn.synthesize(ctx, sent, job.voice, sentenceAttempts)
-			if err != nil {
-				return nil, err
-			}
-			if pcm == nil {
-				pcm = rn.lastResort(sent, failed)
-			}
-			if pcm == nil {
-				lost = true
-				continue
-			}
-			out = append(out, level(pcm))
-		}
-		if lost {
-			if err := rn.dropChunk(); err != nil {
-				return nil, err
-			}
-		}
-		return out, nil
+	if pieces := resplitPieces(job.text, rn.r.maxRunes); len(pieces) > 1 {
+		return rn.resplit(ctx, job, pieces, whole)
 	}
-
-	if pcm = rn.lastResort(job.text, failed); pcm == nil {
+	if pcm = rn.lastResort(job.text, whole); pcm == nil {
 		return nil, rn.dropChunk()
 	}
 	return [][]int16{level(pcm)}, nil
+}
+
+// resplitPieces cuts a chunk that failed every attempt into its sentences,
+// merging a sentence under chunkMinRunes into a neighbour the way Chunks
+// does: a lone «Да.» or «Хм.» is the input the model drawls or runs away on,
+// and under 40 runes neither the slow check nor the recall check can catch
+// it. When merging would leave a single piece («Да.» plus one long sentence),
+// the plain sentences are kept instead, so the long sentence still gets its
+// own fresh attempts rather than going straight to the least-bad whole take.
+// On the 2026-09-29 script, 31 of the 53 chunks of several sentences hold one
+// under 40 runes; merging keeps it from going out alone in 16 of them, and
+// the other 15 are the «Да.» plus one sentence shape.
+func resplitPieces(text string, maxRunes int) []string {
+	sents := Sentences(text)
+	// mergeShortChunks edits its argument in place.
+	if merged := mergeShortChunks(slices.Clone(sents), maxRunes); len(merged) > 1 {
+		return merged
+	}
+	return sents
+}
+
+// resplitPiece is one re-rendered piece of a chunk.
+type resplitPiece struct {
+	text     string
+	pcm      []int16 // nil when the piece was lost
+	leastBad bool    // kept as a last resort: take is what was kept
+	take     candidate
+	failed   []candidate
+}
+
+// resplit re-renders a chunk that failed every attempt piece by piece, each
+// with sentenceAttempts and the least-bad fallback. If a piece is still lost,
+// the chunk's own least-bad whole take is kept instead when it is acceptable
+// and at least as complete as what the pieces saved (whisper's recall against
+// the share of runes kept; any complete take when whisper did not hear it):
+// a whole take rejected only for a lead-in hum beats cutting a sentence out
+// of the dialogue and spending a unit of the drop budget. Only the outcome
+// kept is counted.
+func (rn *renderRun) resplit(ctx context.Context, job chunkJob, texts []string, whole []candidate) ([][]int16, error) {
+	rn.update(func(s *RenderStats) { s.Resplit++ })
+	rn.r.logger.Info("podcast: chunk failed every attempt, re-rendering it sentence by sentence",
+		"pieces", len(texts), "reasons", reasonsOf(whole), "text", clip(job.text, 80))
+
+	pieces := make([]resplitPiece, 0, len(texts))
+	keptRunes, allRunes, lost := 0, 0, false
+	for _, text := range texts {
+		pcm, failed, err := rn.synthesize(ctx, text, job.voice, sentenceAttempts)
+		if err != nil {
+			return nil, err
+		}
+		p := resplitPiece{text: text, pcm: pcm, failed: failed}
+		if pcm == nil {
+			if best, ok := bestAcceptable(failed); ok {
+				p.pcm, p.leastBad, p.take = best.pcm, true, best
+			}
+		}
+		n := utf8.RuneCountInString(text)
+		allRunes += n
+		if p.pcm != nil {
+			keptRunes += n
+		} else {
+			lost = true
+		}
+		pieces = append(pieces, p)
+	}
+
+	if lost {
+		saved := float64(keptRunes) / float64(max(allRunes, 1))
+		if best, ok := bestAcceptable(whole); ok && (best.recall < 0 || best.recall >= saved) {
+			rn.keptLeastBad("podcast: a sentence could not be rendered, kept the least-bad whole take instead",
+				job.text, best)
+			return [][]int16{level(best.pcm)}, nil
+		}
+	}
+
+	out := make([][]int16, 0, len(pieces))
+	for _, p := range pieces {
+		switch {
+		case p.pcm == nil:
+			rn.dropped(p.text, p.failed)
+			continue
+		case p.leastBad:
+			rn.keptLeastBad("podcast: kept the least-bad take", p.text, p.take)
+		}
+		out = append(out, level(p.pcm))
+	}
+	if lost {
+		if err := rn.dropChunk(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // synthesize tries text up to attempts times and returns the first take that
@@ -559,10 +678,22 @@ func (rn *renderRun) earFailed(err error) {
 	}
 }
 
-// lastResort keeps the least-bad complete take of text if it is acceptable,
-// else drops the text (returns nil). Least bad: the best recall, then the
-// fewest failed checks, then the shortest (drawn-out takes are longer).
+// lastResort keeps the least-bad take of text if one is acceptable, else
+// drops the text (returns nil), and counts either outcome.
 func (rn *renderRun) lastResort(text string, failed []candidate) []int16 {
+	best, ok := bestAcceptable(failed)
+	if !ok {
+		rn.dropped(text, failed)
+		return nil
+	}
+	rn.keptLeastBad("podcast: kept the least-bad take", text, best)
+	return best.pcm
+}
+
+// bestAcceptable picks the least-bad acceptable take: the best recall, then
+// the fewest failed checks, then the shortest (drawn-out takes are longer).
+// It only picks; the caller counts what it keeps or drops.
+func bestAcceptable(failed []candidate) (candidate, bool) {
 	var keep []candidate
 	for _, c := range failed {
 		if c.acceptable() {
@@ -570,26 +701,33 @@ func (rn *renderRun) lastResort(text string, failed []candidate) []int16 {
 		}
 	}
 	if len(keep) == 0 {
-		runes := utf8.RuneCountInString(text)
-		rn.update(func(s *RenderStats) {
-			s.DroppedPieces++
-			s.DroppedRunes += runes
-		})
-		rn.r.logger.Warn("podcast: text dropped, no take was usable",
-			"reasons", reasonsOf(failed), "runes", runes, "text", clip(text, 120))
-		return nil
+		return candidate{}, false
 	}
-	best := slices.MinFunc(keep, func(a, b candidate) int {
+	return slices.MinFunc(keep, func(a, b candidate) int {
 		return cmp.Or(
 			cmp.Compare(b.recall, a.recall),
 			cmp.Compare(len(a.reasons), len(b.reasons)),
 			cmp.Compare(a.dur, b.dur),
 		)
-	})
+	}), true
+}
+
+// keptLeastBad counts and logs a take kept although it failed a check.
+func (rn *renderRun) keptLeastBad(msg, text string, c candidate) {
 	rn.update(func(s *RenderStats) { s.LeastBad++ })
-	rn.r.logger.Info("podcast: kept the least-bad take", "reasons", best.reasons, "recall", best.recall,
-		"audio", best.dur.Round(10*time.Millisecond), "text", clip(text, 80))
-	return best.pcm
+	rn.r.logger.Info(msg, "reasons", c.reasons, "recall", c.recall,
+		"audio", c.dur.Round(10*time.Millisecond), "text", clip(text, 80))
+}
+
+// dropped counts and logs text that no take could carry.
+func (rn *renderRun) dropped(text string, failed []candidate) {
+	runes := utf8.RuneCountInString(text)
+	rn.update(func(s *RenderStats) {
+		s.DroppedPieces++
+		s.DroppedRunes += runes
+	})
+	rn.r.logger.Warn("podcast: text dropped, no take was usable",
+		"reasons", reasonsOf(failed), "runes", runes, "text", clip(text, 120))
 }
 
 // dropChunk counts a chunk that lost text and ends the render once the

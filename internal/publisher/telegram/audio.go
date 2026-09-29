@@ -64,6 +64,14 @@ type replyParameters struct {
 // when ReplyTo != 0 the post replies to that message (reply_parameters, so a
 // missing target does not fail the upload).
 //
+// The post is always silent (disable_notification). The digest announcement
+// and its pin alerted subscribers minutes earlier. The worker starts when the
+// digest is published, and the 2026-09-29-2 episode took 202 s to write,
+// render and encode. Another alert for the same issue is noise. A standalone
+// post (ReplyTo == 0) is silent as well. There the announcement id was lost or
+// the announcement failed, but a silent post still appears in the channel and
+// its unread count. It only skips the phone alert.
+//
 // 429 responses are retried after retry_after and network errors after a
 // short backoff; each attempt re-sends the complete body. A network error can
 // also mean Telegram got the file but the reply was lost, so a retry may
@@ -229,7 +237,8 @@ func (a Audio) encode(chatID string) (body []byte, contentType string, err error
 	buf.Grow(len(a.Data) + len(a.Thumbnail) + 4<<10)
 	mw := multipart.NewWriter(&buf)
 
-	fields := [][2]string{{"chat_id", chatID}}
+	// disable_notification is unconditional; SendAudio explains why.
+	fields := [][2]string{{"chat_id", chatID}, {"disable_notification", "true"}}
 	if a.Caption != "" {
 		fields = append(fields, [2]string{"caption", a.Caption}, [2]string{"parse_mode", "HTML"})
 	}

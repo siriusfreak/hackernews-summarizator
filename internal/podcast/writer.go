@@ -92,10 +92,12 @@ func NewWriter(llm, judge adkmodel.LLM, show Show, language string, logger *slog
 
 // WriteStats describes one Write run, for logs and dry runs.
 type WriteStats struct {
-	WriterCalls     int // segment calls including regenerations, plus fix calls
-	Regenerated     int // segments regenerated once (too few turns, missing host, unknown label, cut off)
+	WriterCalls     int // the glossary call, segment calls including regenerations, fix calls
+	GlossaryItems   int // Latin names of the article sent to the glossary call
+	GlossaryKept    int // spoken forms kept by the glossary filter
+	Regenerated     int // segments regenerated once (too few turns, missing host, unknown label, cut off, too long)
 	CutOffTrimmed   int // cut-off last turns dropped after the retry
-	BrandsReplaced  int // dictionary transcriptions in the script
+	BrandsReplaced  int // dictionary and glossary names and acronym versions («GPT шесть») transcribed in the script
 	GateTurns       int // turns failing a hard gate before the fix pass
 	JudgeFlags      int // judge flags kept by the structural filter
 	JudgeDropped    int // judge flags dropped by it
@@ -108,6 +110,9 @@ type WriteStats struct {
 	TurnsDropped    int // turns that were nothing but an unsupported fact
 	OpenersTrimmed  int
 	QuestionsMarked int
+	GoodbyesLonger  int // bare «Пока, Олег.» extended with the farewell before the gates
+	FarewellsFixed  int // invented next-episode times in the sign-off replaced
+	GenderFixed     int // turns where a host spoke of herself or himself in the wrong gender
 	ResidualHard    int // turns still failing a hard gate at the end (kept, logged)
 	Turns           int
 	Runes           int
@@ -153,10 +158,17 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 	}
 	names := [2]string{w.show.Hosts[0].Name, w.show.Hosts[1].Name}
 
-	// The dictionary goes over the article first so the writer copies the
-	// right spoken form; the judge and the fixer see the same text.
-	article, _ := articleBrands.Replace(d.Article)
-	title, _ := articleBrands.Replace(d.Title)
+	// The dictionary and the episode's glossary go over the article first so
+	// the writer copies the right spoken form; the judge and the fixer see
+	// the same text.
+	dictArticle, _ := articleBrands.Replace(d.Article)
+	dictTitle, _ := articleBrands.Replace(d.Title)
+	ep := w.glossary(ctx, d.Slug, dictTitle, dictArticle, &st)
+	if err := ctx.Err(); err != nil {
+		return Script{}, st, fmt.Errorf("podcast script: %w", err)
+	}
+	article, _ := ep.forArticle(dictArticle)
+	title, _ := ep.forArticle(dictTitle)
 	parts := splitArticle(article)
 	if len(parts.Sections) == 0 {
 		// No "## " structure: talk the whole text through as one topic
@@ -167,6 +179,7 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 
 	at := episodeInstant(d)
 	label := w.framing.EpisodeLabel(at, w.loc)
+	farewell := w.framing.Farewell(at, w.loc)
 	episodeDate := at.In(w.loc).Format("2 January 2006")
 	outline := w.outline(parts.Sections)
 	header, err := fillPrompt(scriptPrompts.header, map[string]string{
@@ -191,11 +204,13 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 
 	opening, err := fillPrompt(scriptPrompts.opening, common(map[string]string{
 		"SHOW_NAME": w.show.Name, "ARTICLE_TITLE": title, "INTRO_TEXT": parts.Intro, "TARGET_TURNS": tg.Opening,
+		"NAMES": ep.note(title + "\n" + parts.Intro + "\n" + outline),
 	}))
 	if err != nil {
 		return Script{}, st, fmt.Errorf("podcast script: opening prompt: %w", err)
 	}
-	turns, err := w.writeSegment(ctx, "opening", opening, minTurnsOf(tg.Opening), &st)
+	ceilings := segmentCeilings(parts.Sections)
+	turns, err := w.writeSegment(ctx, "opening", opening, minTurnsOf(tg.Opening), ceilings[0], &st)
 	if err != nil {
 		return Script{}, st, err
 	}
@@ -210,11 +225,12 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 			"SECTION_HEADING": sec.Heading,
 			"TARGET_TURNS":    tg.Section,
 			"TARGET_CHARS":    tg.SectionChars,
+			"NAMES":           ep.note(sec.Heading + "\n" + sec.Body),
 		}))
 		if err != nil {
 			return Script{}, st, fmt.Errorf("podcast script: section prompt: %w", err)
 		}
-		turns, err := w.writeSegment(ctx, fmt.Sprintf("section %d", i+1), prompt, minTurnsOf(tg.Section), &st)
+		turns, err := w.writeSegment(ctx, fmt.Sprintf("section %d", i+1), prompt, minTurnsOf(tg.Section), ceilings[i+1], &st)
 		if err != nil {
 			return Script{}, st, err
 		}
@@ -229,23 +245,31 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 		"OUTRO_TEXT":     outro,
 		"PREVIOUS_TURNS": renderTurnsAB(tailTurns(segs, previousTurnsN)),
 		"SIGNOFF_NOTE":   w.framing.SignoffNote,
+		"FAREWELL":       farewell,
 		"TARGET_TURNS":   tg.Closing,
+		"NAMES":          ep.note(outro),
 	}))
 	if err != nil {
 		return Script{}, st, fmt.Errorf("podcast script: closing prompt: %w", err)
 	}
-	if turns, err = w.writeSegment(ctx, "closing", closing, minTurnsOf(tg.Closing), &st); err != nil {
+	if turns, err = w.writeSegment(ctx, "closing", closing, minTurnsOf(tg.Closing), ceilings[len(ceilings)-1], &st); err != nil {
 		return Script{}, st, err
 	}
 	segs = append(segs, Segment{Turns: turns})
 
-	// Dictionary names and host labels are fixed for free before the gates,
-	// so they never cost a fix call.
+	// Dictionary and glossary names, host labels and bare goodbyes are fixed
+	// for free before the gates, so they never cost a fix call.
 	forEachTurn(segs, func(t *Turn) {
 		t.Text = stripHostLabel(t.Text, names)
 		var n int
-		t.Text, n = scriptBrands.Replace(t.Text)
+		t.Text, n = ep.forScript(t.Text)
 		st.BrandsReplaced += n
+	})
+	forEachSignoffTurn(segs, func(t *Turn) {
+		var ok bool
+		if t.Text, ok = extendBareGoodbye(t.Text, names, farewell); ok {
+			st.GoodbyesLonger++
+		}
 	})
 
 	flags := w.judgeScript(ctx, article, segs, episodeDate, &st)
@@ -259,12 +283,12 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 			st.GateTurns++
 		}
 	}
-	segs = w.fixScript(ctx, article, segs, problems, &st)
+	segs = w.fixScript(ctx, article, ep, segs, problems, &st)
 	if err := ctx.Err(); err != nil {
 		return Script{}, st, fmt.Errorf("podcast script: %w", err)
 	}
 
-	w.cleanup(segs, names, &st)
+	w.cleanup(segs, names, ep, farewell, &st)
 
 	script := Script{Names: names}
 	for _, s := range segs {
@@ -290,7 +314,48 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 	if script.NumTurns() == 0 {
 		return Script{}, st, fmt.Errorf("podcast script: no turns left")
 	}
+	// Each segment was under its ceiling when written; the fixes may grow
+	// lines, each by at most maxRewriteGrowth.
+	if maxRunes := sumInts(ceilings); st.Runes > maxRunes {
+		return Script{}, st, fmt.Errorf("podcast script: %d runes after the fixes, over the %d ceiling for this article", st.Runes, maxRunes)
+	}
+	// A script where most turns still carry digits or Latin is not a
+	// script: the GLM fallback once returned leaked English planning text
+	// with 88 of 92 turns failing a gate. The real 2026-09-29-2 script had
+	// 23 of 66 failing before any fix (35%), so even a fix pass that failed
+	// completely stays under the bar.
+	if float64(st.ResidualHard) > maxResidualShare*float64(st.Turns) {
+		return Script{}, st, fmt.Errorf("podcast script: %d of %d turns still fail a speech gate", st.ResidualHard, st.Turns)
+	}
 	return script, st, nil
+}
+
+// maxResidualShare of turns may still fail a hard gate after the fix pass.
+const maxResidualShare = 0.5
+
+// Length ceilings. The segment targets are soft (sections come out at 1.0–
+// 2.0× their source), so a ceiling is far above them: in 60 measured scripts
+// the longest opening had 1,331 runes, the longest closing 2,120 and the
+// longest section 5,430 (from a 2,782-rune source). A runaway answer is far
+// beyond: the GLM fallback wrote 35–49k runes per segment, 145,691 in all, a
+// 193-minute episode that only Telegram's 50 MB limit stopped after the full
+// render.
+const (
+	openingMaxRunes       = 4000
+	closingMaxRunes       = 5000
+	sectionMaxRunes       = 6000 // 3× the section_chars target
+	sectionMaxSourceShare = 3    // a long section may run to 3× its source
+)
+
+// segmentCeilings are the rune ceilings of the opening, each section and the
+// closing, in order.
+func segmentCeilings(secs []articleSection) []int {
+	out := make([]int, 0, len(secs)+2)
+	out = append(out, openingMaxRunes)
+	for _, s := range secs {
+		out = append(out, max(sectionMaxRunes, sectionMaxSourceShare*utf8.RuneCountInString(s.Body)))
+	}
+	return append(out, closingMaxRunes)
 }
 
 // scriptRunesPerMinute of assembled audio (measured on two full episodes with the
@@ -312,16 +377,20 @@ type segmentIssues struct {
 	missingHost bool
 	unknown     int  // lines with an unknown label were dropped
 	cutOff      bool // generation stopped mid-turn
+	tooLong     bool // over the segment's rune ceiling: a runaway answer
 }
 
 func (i segmentIssues) ok() bool {
-	return !i.tooFew && !i.missingHost && i.unknown == 0 && !i.cutOff
+	return !i.tooFew && !i.missingHost && i.unknown == 0 && !i.cutOff && !i.tooLong
 }
 
 // badness orders candidates: a missing host or a stub is worse than a lost
 // line or a cut-off last turn, which the caller can trim.
 func (i segmentIssues) badness() int {
 	n := 0
+	if i.tooLong {
+		n += 16
+	}
 	if i.missingHost {
 		n += 8
 	}
@@ -351,12 +420,16 @@ func (i segmentIssues) String() string {
 	if i.cutOff {
 		p = append(p, "cut off")
 	}
+	if i.tooLong {
+		p = append(p, "too long")
+	}
 	return strings.Join(p, ", ")
 }
 
-func checkSegment(turns []Turn, st dialogueStats, minTurns int, finish genai.FinishReason) segmentIssues {
+func checkSegment(turns []Turn, st dialogueStats, minTurns, maxRunes int, finish genai.FinishReason) segmentIssues {
 	var is segmentIssues
 	is.tooFew = float64(len(turns)) < 0.6*float64(minTurns)
+	is.tooLong = maxRunes > 0 && runesOfTurns(turns) > maxRunes
 	var seen [2]bool
 	for _, t := range turns {
 		seen[t.Host] = true
@@ -380,8 +453,10 @@ func endsTurn(text string) bool {
 
 // writeSegment runs one writer call and regenerates once if the result is
 // unusable. Of two bad candidates the less bad one is kept; a cut-off last
-// turn is dropped rather than spoken half-finished.
-func (w *Writer) writeSegment(ctx context.Context, name, prompt string, minTurns int, st *WriteStats) ([]Turn, error) {
+// turn is dropped rather than spoken half-finished. A segment still over its
+// rune ceiling after the retry is an error, never "the best we have": it
+// would go to the synthesizer as a multi-hour episode.
+func (w *Writer) writeSegment(ctx context.Context, name, prompt string, minTurns, maxRunes int, st *WriteStats) ([]Turn, error) {
 	names := [2]string{w.show.Hosts[0].Name, w.show.Hosts[1].Name}
 	var (
 		best    []Turn
@@ -401,7 +476,7 @@ func (w *Writer) writeSegment(ctx context.Context, name, prompt string, minTurns
 			continue
 		}
 		turns, ps := parseDialogue(raw, names)
-		is := checkSegment(turns, ps, minTurns, finish)
+		is := checkSegment(turns, ps, minTurns, maxRunes, finish)
 		for _, line := range ps.unknown {
 			w.logger.Warn("podcast: dropped a line with an unknown speaker", "segment", name, "line", clipForLog(line, 200))
 		}
@@ -424,6 +499,9 @@ func (w *Writer) writeSegment(ctx context.Context, name, prompt string, minTurns
 			lastErr = fmt.Errorf("no turns parsed")
 		}
 		return nil, fmt.Errorf("podcast %s: %w", name, lastErr)
+	}
+	if issues.tooLong {
+		return nil, fmt.Errorf("podcast %s: %d runes, over the %d ceiling", name, runesOfTurns(best), maxRunes)
 	}
 	if issues.cutOff && len(best) > 1 {
 		w.logger.Warn("podcast: dropping cut-off last turn", "segment", name, "turn", clipForLog(best[len(best)-1].Text, 120))
@@ -521,6 +599,25 @@ func forEachTurn(segs []Segment, fn func(*Turn)) {
 	}
 }
 
+// forEachSignoffTurn visits the last signoffTurns turns of the episode.
+func forEachSignoffTurn(segs []Segment, fn func(*Turn)) {
+	if len(segs) == 0 {
+		return
+	}
+	last := segs[len(segs)-1].Turns
+	for i := max(0, len(last)-signoffTurns); i < len(last); i++ {
+		fn(&last[i])
+	}
+}
+
+func sumInts(xs []int) int {
+	n := 0
+	for _, x := range xs {
+		n += x
+	}
+	return n
+}
+
 func runesOfTurns(turns []Turn) int {
 	n := 0
 	for _, t := range turns {
@@ -537,13 +634,26 @@ func clipForLog(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-// cleanup is the deterministic last pass over the script text.
-func (w *Writer) cleanup(segs []Segment, names [2]string, st *WriteStats) {
+// cleanup is the deterministic last pass over the script text. ep spells the
+// names (dictionary and glossary), so a Latin name a fix left behind gets the
+// same spelling as everywhere else in the episode.
+func (w *Writer) cleanup(segs []Segment, names [2]string, ep episodeNames, farewell string, st *WriteStats) {
+	forEachSignoffTurn(segs, func(t *Turn) {
+		old := t.Text
+		var n int
+		if t.Text, n = fixSignoffCadence(t.Text, farewell); n > 0 {
+			st.FarewellsFixed += n
+			w.logger.Info("podcast: sign-off farewell replaced", "old", old, "new", t.Text)
+		}
+	})
 	line := 0
 	forEachTurn(segs, func(t *Turn) {
 		line++
 		t.Text = strings.Join(strings.Fields(stripHostLabel(t.Text, names)), " ")
 		var ok bool
+		if t.Text, ok = fixHostGender(t.Text, t.Host); ok {
+			st.GenderFixed++
+		}
 		if t.Text, ok = trimOpeners(t.Text); ok {
 			st.OpenersTrimmed++
 		}
@@ -551,7 +661,7 @@ func (w *Writer) cleanup(segs []Segment, names [2]string, st *WriteStats) {
 			st.QuestionsMarked++
 		}
 		var n int
-		t.Text, n = scriptBrands.Replace(t.Text)
+		t.Text, n = ep.forScript(t.Text)
 		st.BrandsReplaced += n
 		// What is left is kept: ForSpeech and the renderer's QA cope with a
 		// stray name better than a hole in the conversation would.

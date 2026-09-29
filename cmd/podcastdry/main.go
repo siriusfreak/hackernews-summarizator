@@ -28,6 +28,7 @@ import (
 
 	adkmodel "google.golang.org/adk/model"
 
+	"hackernews-summarizator/internal/audio"
 	"hackernews-summarizator/internal/config"
 	"hackernews-summarizator/internal/domain"
 	"hackernews-summarizator/internal/model/openaicompat"
@@ -72,6 +73,8 @@ type report struct {
 	WhisperQA   bool                `json:"whisperQA"`
 	Write       *podcast.WriteStats `json:"write,omitempty"`
 	Render      podcast.RenderStats `json:"render"`
+	Encode      audio.EncodeStats   `json:"encode"`
+	Stage       string              `json:"stage,omitempty"` // where a failed run stopped (podcast.Stage*)
 	WriteSec    float64             `json:"writeSec"`
 	RenderSec   float64             `json:"renderSec"`
 	EncodeSec   float64             `json:"encodeSec"`
@@ -107,6 +110,12 @@ func run(ctx context.Context, logger *slog.Logger, slug, outDir, scriptFile stri
 	base := filepath.Join(outDir, name)
 	rep := report{Slug: d.Slug, Title: d.Title, Episode: pl.Writer.EpisodeLabel(d), MP3: base + ".mp3", WhisperQA: pl.WhisperQA}
 
+	// As Produce does: a TTS that is down or lacks a host's voice fails the
+	// run in a second, before the LLM script is paid for.
+	if err := pl.Renderer.Preflight(ctx); err != nil {
+		return fmt.Errorf("%s: %w", podcast.StagePreflight, err)
+	}
+
 	var script podcast.Script
 	if scriptFile != "" {
 		text, err := os.ReadFile(scriptFile)
@@ -138,7 +147,7 @@ func run(ctx context.Context, logger *slog.Logger, slug, outDir, scriptFile stri
 	rep.Turns, rep.Runes = script.NumTurns(), script.Runes()
 
 	res, err := podcast.ProduceScript(ctx, script, pl.Renderer, podcast.EpisodeTags(d, pl.Show.Name, cfg.DigestLocation), rep.MP3)
-	rep.Render = res.RenderStats
+	rep.Render, rep.Encode, rep.Stage = res.RenderStats, res.EncodeStats, res.Stage
 	rep.RenderSec, rep.EncodeSec = res.RenderTime.Seconds(), res.EncodeTime.Seconds()
 	rep.DurationSec, rep.SizeBytes = res.Duration.Seconds(), res.SizeBytes
 	if res.Duration > 0 {
@@ -158,8 +167,9 @@ func run(ctx context.Context, logger *slog.Logger, slug, outDir, scriptFile stri
 
 	logger.Info("DRY RUN: would post to Telegram (not posted)", "file", podcast.FileName(d),
 		"reply_to_announcement", d.AnnounceMessageID, "caption", rep.Caption)
-	fmt.Printf("episode:  %s\nmp3:      %s (%.1f min, %.1f MB)\nscript:   %s (%d turns, %d runes, %.0f runes/min)\nstats:    %s\nwall:     write %.0fs, render %.0fs, encode %.1fs, total %.0fs\n",
-		rep.Episode, rep.MP3, res.Duration.Minutes(), float64(res.SizeBytes)/1e6, rep.Script, rep.Turns, rep.Runes,
+	fmt.Printf("episode:  %s\nmp3:      %s (%.1f min, %.1f MB, true peak %.1f dBTP measured=%v, %d encodes, trim %.1f dB)\nscript:   %s (%d turns, %d runes, %.0f runes/min)\nstats:    %s\nwall:     write %.0fs, render %.0fs, encode %.1fs, total %.0fs\n",
+		rep.Episode, rep.MP3, res.Duration.Minutes(), float64(res.SizeBytes)/1e6, rep.Encode.TruePeak, rep.Encode.Measured,
+		rep.Encode.Encodes, rep.Encode.Trim, rep.Script, rep.Turns, rep.Runes,
 		rep.RunesPerMin, base+".json", rep.WriteSec, rep.RenderSec, rep.EncodeSec, rep.TotalSec)
 	return nil
 }

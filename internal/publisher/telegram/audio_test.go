@@ -110,12 +110,13 @@ func TestSendAudioSendsEveryField(t *testing.T) {
 		t.Errorf("path = %q, want %q", got.path, want)
 	}
 	wantFields := map[string]string{
-		"chat_id":    "@hn_digest",
-		"caption":    caption,
-		"parse_mode": "HTML",
-		"title":      "Вечерний выпуск, двадцать девятое сентября",
-		"performer":  "Дайджест Хакер Ньюс",
-		"duration":   "812",
+		"chat_id":              "@hn_digest",
+		"disable_notification": "true",
+		"caption":              caption,
+		"parse_mode":           "HTML",
+		"title":                "Вечерний выпуск, двадцать девятое сентября",
+		"performer":            "Дайджест Хакер Ньюс",
+		"duration":             "812",
 	}
 	for k, want := range wantFields {
 		if got.fields[k] != want {
@@ -176,6 +177,10 @@ func TestSendAudioOmitsUnsetOptionalFields(t *testing.T) {
 	}
 	if got.fields["chat_id"] != "@hn_digest" {
 		t.Errorf("chat_id = %q", got.fields["chat_id"])
+	}
+	// A standalone post (no ReplyTo) is silent too, not only a reply.
+	if got.fields["disable_notification"] != "true" {
+		t.Errorf("disable_notification = %q, want \"true\"", got.fields["disable_notification"])
 	}
 }
 

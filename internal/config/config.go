@@ -56,9 +56,11 @@ type Config struct {
 	// PodcastLookback bounds which digests get a podcast, so switching the
 	// feature on does not back-fill the whole archive into the channel.
 	PodcastLookback time.Duration
-	// PodcastReasoningEffort applies to the podcast script writer only
-	// ("none" by default): with "low" the writer returned an empty answer
-	// 3 times in 65 calls, with "none" 0 in 110 and faster.
+	// PodcastReasoningEffort applies to the podcast script writer's primary
+	// model only ("none" by default): with "low" DeepSeek-V4-Flash returned an
+	// empty answer 3 times in 65 calls, with "none" 0 in 110 and faster. The
+	// writer's fallback keeps ReasoningEffort: GLM-5.3 on "none" writes its
+	// reasoning into the script (see pipeline.WriterLLM).
 	PodcastReasoningEffort string
 }
 

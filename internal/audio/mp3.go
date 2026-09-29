@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,28 +23,82 @@ type Tags struct {
 // -loglevel error the useful line is the last one.
 const stderrTailBytes = 2048
 
+// MaxTruePeak is the ceiling (dBTP) EncodeMP3 holds an episode's true peak to,
+// as ffmpeg's EBU R128 meter reads the finished MP3: below the -1 dBTP that
+// podcast platforms and EBU R128 ask for, with room for a player's own
+// resampling.
+const MaxTruePeak = -1.5
+
+const (
+	// maxEncodes bounds the encodes one episode may take when its true peak
+	// keeps landing over the ceiling; the last one is kept either way.
+	maxEncodes = 3
+	// trimMargin is how far under the ceiling a re-encode aims. The codec's
+	// overshoot moves erratically with the gain: a 0.3 dB trim lowered one
+	// render's peak by only 0.1 dB, while each of ten trims of 0.5 to 2 dB on
+	// two renders lowered it by at least 0.7 dB.
+	trimMargin = 0.5
+)
+
+// truePeakCeiling is MaxTruePeak; tests lower it to force a re-encode.
+var truePeakCeiling = MaxTruePeak
+
+// EncodeStats is what EncodeMP3WithStats measured on the file it kept.
+type EncodeStats struct {
+	// TruePeak is the MP3's true peak in dBTP; meaningless unless Measured.
+	TruePeak float64
+	Measured bool
+	// Trim is the gain in dB (0 or negative) applied after loudnorm to bring
+	// the true peak under MaxTruePeak.
+	Trim    float64
+	Encodes int
+}
+
 // EncodeMP3 pipes PCM into ffmpeg (loudnorm, 44.1 kHz mono libmp3lame 64k,
-// ID3v2.3 tags, cover) and writes dstPath. On failure the partial file is
+// ID3v2.3 tags, cover) and writes dstPath, re-encoding it a little quieter if
+// its true peak lands over MaxTruePeak. On failure the partial file is
 // removed and the error carries the tail of ffmpeg's stderr.
 //
-// Measured choices: single-pass loudnorm lands at -16.7 LUFS / -1.5 dBTP
-// (two-pass stays "dynamic" for speech, so it buys nothing); -ar 44100 is
-// mandatory because loudnorm resamples to 192 kHz internally and the MP3 would
-// otherwise come out at 48 kHz; 64 kbps mono is ~7.2 MB per 15 minutes, plenty
-// for TTS speech. The output must be a real file, not a pipe: the Xing/LAME
-// header with the correct duration is written by seeking back at the end, and
-// players use it for the length and seeking. -f mp3 is explicit so a temporary
-// name like "x.mp3.tmp" still encodes.
+// Measured choices: single-pass loudnorm at I=-15.7:TP=-3 lands real episodes
+// at -16.6 LUFS (two-pass stays "dynamic" for speech, so it buys nothing).
+// The MP3 encoder then overshoots loudnorm's limiter by 0.7 to 1.7 dB on
+// fresh renders of one script (loudnorm's 44.1 kHz output peaks exactly at
+// TP, the MP3 made from it does not), and no static setting bounds that: at
+// TP=-1.5 renders came out at -0.6 to -1.5 dBTP, at TP=-3 at -1.3 to -2.4
+// (2 of 8 over -1.5), TP=-4 still gave -1.5 on one input, and LAME's quality
+// setting alone moved that input between -0.7 and -3.3. So the finished file
+// is measured (~2.6 s for 14 minutes) and, when over the ceiling, encoded
+// again with the gain trimmed after loudnorm (see trimMargin). TP=-3 keeps
+// that to about one episode in four, and I=-15.7 makes up the loudness the
+// tighter limiter takes (I=-16 lands at -16.7 to -17.0 LUFS). A trimmed
+// episode is quieter by the trim: -0.7 dB took one from -1.3 to -2.9 dBTP and
+// to -17.3 LUFS.
+//
+// -ar 44100 is mandatory because loudnorm resamples to 192 kHz internally and
+// the MP3 would otherwise come out at 48 kHz; 64 kbps mono is ~7.2 MB per 15
+// minutes, plenty for TTS speech. The output must be a real file, not a pipe:
+// the Xing/LAME header with the correct duration is written by seeking back at
+// the end, and players use it for the length and seeking. -f mp3 is explicit
+// so a temporary name like "x.mp3.tmp" still encodes.
 func EncodeMP3(ctx context.Context, pcm []int16, sampleRate int, tags Tags, dstPath string) error {
+	_, err := EncodeMP3WithStats(ctx, pcm, sampleRate, tags, dstPath)
+	return err
+}
+
+// EncodeMP3WithStats is EncodeMP3 plus the true peak it measured. A failed
+// measurement does not fail the encode: the file is complete, only
+// unchecked (Measured is false).
+func EncodeMP3WithStats(ctx context.Context, pcm []int16, sampleRate int, tags Tags, dstPath string) (EncodeStats, error) {
+	var st EncodeStats
 	if len(pcm) == 0 {
-		return errors.New("encode mp3: no audio")
+		return st, errors.New("encode mp3: no audio")
 	}
 	if sampleRate <= 0 {
-		return fmt.Errorf("encode mp3: invalid sample rate %d", sampleRate)
+		return st, fmt.Errorf("encode mp3: invalid sample rate %d", sampleRate)
 	}
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {
-		return fmt.Errorf("encode mp3: ffmpeg with libmp3lame is required but was not found in PATH: %w", err)
+		return st, fmt.Errorf("encode mp3: ffmpeg with libmp3lame is required but was not found in PATH: %w", err)
 	}
 
 	coverPath := ""
@@ -51,7 +106,7 @@ func EncodeMP3(ctx context.Context, pcm []int16, sampleRate int, tags Tags, dstP
 		// ffmpeg reads the PCM from stdin, so the cover needs a file of its own.
 		f, err := os.CreateTemp("", "podcast-cover-*.jpg")
 		if err != nil {
-			return fmt.Errorf("encode mp3: cover temp file: %w", err)
+			return st, fmt.Errorf("encode mp3: cover temp file: %w", err)
 		}
 		coverPath = f.Name()
 		defer os.Remove(coverPath)
@@ -60,12 +115,36 @@ func EncodeMP3(ctx context.Context, pcm []int16, sampleRate int, tags Tags, dstP
 			werr = cerr
 		}
 		if werr != nil {
-			return fmt.Errorf("encode mp3: write cover temp file: %w", werr)
+			return st, fmt.Errorf("encode mp3: write cover temp file: %w", werr)
 		}
 	}
 
+	for {
+		st.Encodes++
+		if err := encodeOnce(ctx, ffmpeg, mp3Args(sampleRate, tags, coverPath, dstPath, st.Trim), pcm, dstPath); err != nil {
+			return st, err
+		}
+		tp, err := measureTruePeak(ctx, ffmpeg, dstPath)
+		if err != nil {
+			if ctx.Err() != nil {
+				_ = os.Remove(dstPath)
+				return st, fmt.Errorf("encode mp3: %w", ctx.Err())
+			}
+			st.Measured = false
+			return st, nil
+		}
+		st.TruePeak, st.Measured = tp, true
+		if tp <= truePeakCeiling || st.Encodes >= maxEncodes {
+			return st, nil
+		}
+		st.Trim += truePeakCeiling - tp - trimMargin
+	}
+}
+
+// encodeOnce runs one ffmpeg encode of pcm to dstPath.
+func encodeOnce(ctx context.Context, ffmpeg string, args []string, pcm []int16, dstPath string) error {
 	stderr := &tailBuffer{max: stderrTailBytes}
-	cmd := exec.CommandContext(ctx, ffmpeg, mp3Args(sampleRate, tags, coverPath, dstPath)...)
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
 	cmd.Stdin = &pcmReader{pcm: pcm}
 	cmd.Stderr = stderr
 	// Bounds how long Wait lingers on the stdin copy after ffmpeg is killed.
@@ -93,10 +172,32 @@ func EncodeMP3(ctx context.Context, pcm []int16, sampleRate int, tags Tags, dstP
 	return nil
 }
 
-// mp3Args builds the single ffmpeg invocation. Each argument is its own exec
-// string — no shell, so titles need no quoting. Without a cover there is no
-// second input and no video mapping.
-func mp3Args(sampleRate int, tags Tags, coverPath, dstPath string) []string {
+// truePeakRe finds the true peak in the summary ffmpeg's ebur128 filter logs
+// at the end of a run.
+var truePeakRe = regexp.MustCompile(`True peak:\s+Peak:\s+(-?[0-9.]+|-inf) dBFS`)
+
+// measureTruePeak reads the true peak (dBTP) of the audio file at path with
+// ffmpeg's EBU R128 meter, which oversamples 4× as the standard asks — the
+// reading loudness tools and platforms go by.
+func measureTruePeak(ctx context.Context, ffmpeg, path string) (float64, error) {
+	out := &tailBuffer{max: 4096}
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-nostats", "-i", path,
+		"-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-")
+	cmd.Stderr = out
+	if err := cmd.Run(); err != nil {
+		return 0, fmt.Errorf("measure true peak: ffmpeg: %w: %s", err, out.String())
+	}
+	m := truePeakRe.FindAllStringSubmatch(out.String(), -1)
+	if len(m) == 0 {
+		return 0, fmt.Errorf("measure true peak: no summary in ffmpeg's output: %s", out.String())
+	}
+	return strconv.ParseFloat(m[len(m)-1][1], 64)
+}
+
+// mp3Args builds one ffmpeg encode. Each argument is its own exec string — no
+// shell, so titles need no quoting. Without a cover there is no second input
+// and no video mapping. trim (dB, 0 or negative) is applied after loudnorm.
+func mp3Args(sampleRate int, tags Tags, coverPath, dstPath string, trim float64) []string {
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-f", "s16le", "-ar", strconv.Itoa(sampleRate), "-ac", "1", "-i", "pipe:0",
@@ -108,8 +209,12 @@ func mp3Args(sampleRate int, tags Tags, coverPath, dstPath string) []string {
 	if coverPath != "" {
 		args = append(args, "-map", "1:v:0")
 	}
+	filter := "loudnorm=I=-15.7:TP=-3:LRA=11"
+	if trim != 0 {
+		filter += ",volume=" + strconv.FormatFloat(trim, 'f', 2, 64) + "dB"
+	}
 	args = append(args,
-		"-filter:a", "loudnorm=I=-16:TP=-1.5:LRA=11",
+		"-filter:a", filter,
 		"-ar", "44100", "-ac", "1",
 		"-c:a", "libmp3lame", "-b:a", "64k",
 	)

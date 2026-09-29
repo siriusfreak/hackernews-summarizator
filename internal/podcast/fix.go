@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/sync/errgroup"
@@ -65,7 +67,7 @@ const fixRounds = 2
 // the last round loses the sentence that carries it — the project never
 // publishes invented facts, and a missing sentence is the lesser harm. The
 // speech-gate leftovers are kept and logged by the cleanup.
-func (w *Writer) fixScript(ctx context.Context, source string, segs []Segment, problems map[int][]lineProblem, st *WriteStats) []Segment {
+func (w *Writer) fixScript(ctx context.Context, source string, ep episodeNames, segs []Segment, problems map[int][]lineProblem, st *WriteStats) []Segment {
 	if len(problems) == 0 {
 		return segs
 	}
@@ -99,7 +101,7 @@ func (w *Writer) fixScript(ctx context.Context, source string, segs []Segment, p
 			}
 			st.WriterCalls++
 			g.Go(func() error {
-				rewrites[si] = w.fixSegment(ctx, source, segs[si].Turns, starts[si], bySeg[si])
+				rewrites[si] = w.fixSegment(ctx, source, ep, segs[si].Turns, starts[si], bySeg[si])
 				return nil
 			})
 		}
@@ -134,7 +136,7 @@ func (w *Writer) fixScript(ctx context.Context, source string, segs []Segment, p
 			w.logger.Warn("podcast: fix not applied", "round", round, "line", ln, "reason", reason,
 				"problems", problemList(ps), "old", *cur, "new", rewrite)
 			if round < fixRounds {
-				next[ln] = ps
+				next[ln] = withRefusal(ps, rewrite, reason)
 				continue
 			}
 			for _, p := range ps {
@@ -178,17 +180,46 @@ func (w *Writer) fixScript(ctx context.Context, source string, segs []Segment, p
 	return segs
 }
 
+// withRefusal tells round 2 why the round-1 rewrite was refused. Without it
+// round 2 resends the identical prompt and gets the identical answer: the
+// fixer repeated its «С У З Е», or again dropped the first sentence of a
+// line while transcribing the second («content lost (kept 0.57)» twice on the
+// real 2026-09-29-2 article), and the original line was kept with its Latin.
+func withRefusal(ps []lineProblem, rewrite, reason string) []lineProblem {
+	if strings.TrimSpace(rewrite) == "" {
+		return ps // nothing came back: the same request is the right retry
+	}
+	out := slices.Clone(ps)
+	refused := func(why string) {
+		out = append(out, lineProblem{msg: fmt.Sprintf("your previous rewrite «%s» was refused: %s", rewrite, why)})
+	}
+	switch {
+	case strings.HasPrefix(reason, rejectGatesPrefix):
+		for _, code := range hardViolations(rewrite) {
+			refused(gateMessage(code, rewrite))
+		}
+	case strings.HasPrefix(reason, "content lost"), strings.HasPrefix(reason, "collapsed"):
+		refused("it dropped part of the line; keep every sentence and change only what the problem names")
+	case strings.HasPrefix(reason, "grew"):
+		refused("it is much longer than the line; keep about the same length")
+	case reason == "unchanged":
+		refused("it did not change the unsupported fragment")
+	}
+	return out
+}
+
 // fixSegment asks the writer for rewrites of the given lines of one segment
 // and returns the ones it answered, by global line number.
-func (w *Writer) fixSegment(ctx context.Context, source string, turns []Turn, first int, lines map[int][]lineProblem) map[int]string {
+func (w *Writer) fixSegment(ctx context.Context, source string, ep episodeNames, turns []Turn, first int, lines map[int][]lineProblem) map[int]string {
 	names := [2]string{w.show.Hosts[0].Name, w.show.Hosts[1].Name}
 	var pl []string
 	for _, ln := range sortedLineNumbers(lines) {
 		pl = append(pl, fmt.Sprintf("%d: %s", ln, problemList(lines[ln])))
 	}
+	script := numberedTurns(turns, names, first)
 	prompt, err := fillPrompt(scriptPrompts.fix, map[string]string{
 		"HOST_A": names[0], "HOST_B": names[1], "SPEECH_RULES": scriptPrompts.speechRules,
-		"SOURCE": source, "NUMBERED_SCRIPT": numberedTurns(turns, names, first),
+		"SOURCE": source, "NUMBERED_SCRIPT": script, "NAMES": ep.note(script),
 		"PROBLEMS": strings.Join(pl, "\n"),
 	})
 	if err != nil {
@@ -237,12 +268,22 @@ const (
 	minRewriteShare = 0.6 // of the expected length (old minus the flagged quotes)
 	minKeptContent  = 0.6 // of the content words outside the flagged quotes
 	minContentWords = 6   // shorter turns may be rewritten freely
+	// A rewrite may grow to twice the line plus a sentence: a transcription
+	// or a padded goodbye grows, a runaway answer (leaked reasoning, the
+	// neighbouring lines copied in) grows far more.
+	maxRewriteGrowth = 2
+	maxRewriteExtra  = 120 // runes
 )
+
+const rejectGatesPrefix = "fails speech gates: "
 
 // rejectRewrite returns why a rewrite is refused, or "" to apply it.
 func rejectRewrite(old, rewrite string, ps []lineProblem) string {
 	if v := hardViolations(rewrite); len(v) > 0 {
-		return "fails speech gates: " + strings.Join(v, ",")
+		return rejectGatesPrefix + strings.Join(v, ",")
+	}
+	if n, o := utf8.RuneCountInString(rewrite), utf8.RuneCountInString(old); n > maxRewriteGrowth*o+maxRewriteExtra {
+		return fmt.Sprintf("grew (%d runes from %d)", n, o)
 	}
 	var quotes []string
 	removed := 0
@@ -270,10 +311,19 @@ var fixStemWordRe = regexp.MustCompile(`[\p{L}\p{N}_]{4,}`)
 // fixContentKept is the share of old's content words (4+ letters, compared
 // by their first five letters so inflection does not count as a change),
 // outside the flagged quotes, that survive in the rewrite.
+//
+// Words of old with a Latin letter or a digit do not count: they are exactly
+// what the latin and digit gates ask the fixer to change, and a transcription
+// never keeps the Latin stem. Counting them refused a correct rewrite of a
+// product rundown («Bartender, Sane Bar, Hidden Bar, Ice и Dozer в macOS
+// Tahoe» → «Бартендер, Сейн Бар…») as «content lost (kept 0.33)».
 func fixContentKept(old, rewrite string, quotes []string) float64 {
-	stems := func(s string) map[string]bool {
+	stems := func(s string, skipASCII bool) map[string]bool {
 		out := map[string]bool{}
 		for _, w := range fixStemWordRe.FindAllString(strings.ToLower(s), -1) {
+			if skipASCII && strings.IndexFunc(w, isASCIILetterOrDigit) >= 0 {
+				continue
+			}
 			if r := []rune(w); len(r) > 5 {
 				w = string(r[:5])
 			}
@@ -281,15 +331,15 @@ func fixContentKept(old, rewrite string, quotes []string) float64 {
 		}
 		return out
 	}
-	q := stems(strings.Join(quotes, " "))
-	ow := stems(old)
+	q := stems(strings.Join(quotes, " "), false)
+	ow := stems(old, true)
 	for w := range q {
 		delete(ow, w)
 	}
 	if len(ow) < minContentWords {
 		return 1
 	}
-	nw := stems(rewrite)
+	nw := stems(rewrite, false)
 	kept := 0
 	for w := range ow {
 		if nw[w] {
@@ -297,6 +347,10 @@ func fixContentKept(old, rewrite string, quotes []string) float64 {
 		}
 	}
 	return float64(kept) / float64(len(ow))
+}
+
+func isASCIILetterOrDigit(r rune) bool {
+	return r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r))
 }
 
 func problemList(ps []lineProblem) string {

@@ -25,16 +25,19 @@ func TestPromptsLoad(t *testing.T) {
 func TestPromptPlaceholdersAreKnown(t *testing.T) {
 	provided := map[string][]string{
 		"header":  {"SHOW_NAME", "HOST_A", "HOST_B"},
-		"opening": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "SHOW_NAME", "ARTICLE_TITLE", "INTRO_TEXT", "TARGET_TURNS"},
+		"opening": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "SHOW_NAME", "ARTICLE_TITLE", "INTRO_TEXT", "TARGET_TURNS", "NAMES"},
 		"section": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "SECTION_TEXT", "PREVIOUS_TURNS", "SECTION_NUMBER",
-			"SECTION_COUNT", "SECTION_HEADING", "TARGET_TURNS", "TARGET_CHARS"},
-		"closing": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "OUTRO_TEXT", "PREVIOUS_TURNS", "SIGNOFF_NOTE", "TARGET_TURNS"},
-		"judge":   {"HOST_A", "HOST_B", "EPISODE_DATE", "SOURCE", "NUMBERED_SCRIPT"},
-		"fix":     {"HOST_A", "HOST_B", "SPEECH_RULES", "SOURCE", "NUMBERED_SCRIPT", "PROBLEMS"},
+			"SECTION_COUNT", "SECTION_HEADING", "TARGET_TURNS", "TARGET_CHARS", "NAMES"},
+		"closing": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "OUTRO_TEXT", "PREVIOUS_TURNS", "SIGNOFF_NOTE",
+			"FAREWELL", "TARGET_TURNS", "NAMES"},
+		"judge":    {"HOST_A", "HOST_B", "EPISODE_DATE", "SOURCE", "NUMBERED_SCRIPT"},
+		"fix":      {"HOST_A", "HOST_B", "SPEECH_RULES", "SOURCE", "NUMBERED_SCRIPT", "PROBLEMS", "NAMES"},
+		"glossary": {"ITEMS"},
 	}
 	tpls := map[string]string{
 		"header": scriptPrompts.header, "opening": scriptPrompts.opening, "section": scriptPrompts.section,
 		"closing": scriptPrompts.closing, "judge": scriptPrompts.judge, "fix": scriptPrompts.fix,
+		"glossary": scriptPrompts.glossary,
 	}
 	for name, tpl := range tpls {
 		vals := map[string]string{}

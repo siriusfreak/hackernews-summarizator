@@ -1,7 +1,9 @@
 package podcast
 
 import (
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -42,7 +44,7 @@ var brandDictionary = []struct {
 	{[]string{"MongoDB", "Mongo DB"}, "Монго Ди Би"},
 	{[]string{"H100"}, "Эйч сто"},
 	{[]string{"The Onion"}, "Онион"},
-	{[]string{"Hacker News"}, "Хакер Ньюс"},
+	{[]string{"Hacker News", "HN"}, "Хакер Ньюс"},
 	{[]string{"Claude"}, "Клод"},
 	{[]string{"ChatGPT"}, "Чат GPT"},
 	{[]string{"DevDay"}, "Дев Дэй"},
@@ -71,6 +73,25 @@ var brandDictionary = []struct {
 	{[]string{"DeepSeek"}, "Дипсик"},
 	{[]string{"Gemini"}, "Джемини"},
 	{[]string{"Codex"}, "Кодекс"},
+	// Operating systems and the names around them: on the real 2026-09-29-2
+	// digest the fixer wrote «Ай О С», «мак О С», «Никс О С», «Хромбук Ос»
+	// (for ChromeOS) and «Опен С У З Е», and whisper heard «А пенсия СУЕ».
+	// «О Эс» is how Russian engineers say OS inside a product name; spaced
+	// capitalised parts read correctly (Эс Кью Лайт 6 of 6).
+	{[]string{"iOS"}, "Ай О Эс"},
+	{[]string{"macOS", "MacOS"}, "Мак О Эс"},
+	{[]string{"ChromeOS", "Chrome OS"}, "Хром О Эс"},
+	{[]string{"Chromebooks"}, "Хромбуки"}, // whole-word match: the plural needs its own entry
+	{[]string{"Chromebook"}, "Хромбук"},
+	{[]string{"Chrome"}, "Хром"},
+	{[]string{"NixOS"}, "Никс О Эс"},
+	{[]string{"openSUSE"}, "Опен Сузе"},
+	{[]string{"SUSE"}, "Сузе"},
+	{[]string{"Fedora"}, "Федора"},
+	{[]string{"IBM"}, "Ай Би Эм"},
+	{[]string{"Gmail"}, "Джимейл"},
+	{[]string{"Firebase"}, "Файрбейс"},
+	{[]string{"Xcode"}, "Икскод"},
 }
 
 // scriptOnlyBrands fix Cyrillic spellings of the allowlisted acronyms: «ГПТ»
@@ -94,10 +115,19 @@ type brandEntry struct{ from, to string }
 type brandReplacer struct{ entries []brandEntry }
 
 func newBrandReplacer(withScriptOnly bool) brandReplacer {
+	return newBrandReplacerWith(nil, withScriptOnly)
+}
+
+// newBrandReplacerWith merges the dictionary with per-episode entries (the
+// glossary). The dictionary wins: an extra entry for a name it already has is
+// ignored, so a curated spelling is never replaced by a generated one.
+func newBrandReplacerWith(extra []brandEntry, withScriptOnly bool) brandReplacer {
 	var r brandReplacer
+	known := map[string]bool{}
 	add := func(variants []string, to string) {
 		for _, v := range variants {
 			r.entries = append(r.entries, brandEntry{v, to})
+			known[v] = true
 		}
 	}
 	for _, e := range brandDictionary {
@@ -107,6 +137,13 @@ func newBrandReplacer(withScriptOnly bool) brandReplacer {
 		for _, e := range scriptOnlyBrands {
 			add(e.variants, e.spoken)
 		}
+	}
+	for _, e := range extra {
+		if e.from == "" || known[e.from] {
+			continue
+		}
+		known[e.from] = true
+		r.entries = append(r.entries, e)
 	}
 	// Longest first, so "Hacker News" wins over a shorter entry sharing its start.
 	sort.SliceStable(r.entries, func(i, j int) bool { return len(r.entries[i].from) > len(r.entries[j].from) })
@@ -160,4 +197,60 @@ func (br brandReplacer) matchAt(text string, i int) (brandEntry, bool) {
 // or apostrophe does not ("Linux-VM" → "Линукс-VM").
 func isBrandWordRune(r rune) bool {
 	return r >= 0 && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_')
+}
+
+// acronymVersionRe is an allowlisted acronym with a version: "GPT-6",
+// "GPT-5.6", "GPT 5.5". The acronym reads well in Latin, the digits do not
+// (37%), and rule 2 already asks for «GPT шесть точка один». The writer copied
+// "GPT-6" from the source anyway, and the fix call kept the digit in both
+// rounds on the real 2026-09-29-2 article, so it went to the synthesizer.
+var acronymVersionRe = regexp.MustCompile(`(?:^|[^\p{L}\p{N}_])((?:API|VPN|SSD|USB|HTML|GPT)[- ](\d{1,2})(?:\.(\d{1,2}))?)(?:[^\p{L}\p{N}_.]|\.(?:[^\p{N}]|$)|$)`)
+
+var (
+	smallNumberWords = [20]string{"ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять",
+		"десять", "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать",
+		"семнадцать", "восемнадцать", "девятнадцать"}
+	tensWords = [10]string{"", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят", "семьдесят", "восемьдесят", "девяносто"}
+)
+
+// numberWords0to99 spells n (0–99) in the nominative.
+func numberWords0to99(n int) string {
+	switch {
+	case n < 20:
+		return smallNumberWords[n]
+	case n%10 == 0:
+		return tensWords[n/10]
+	}
+	return tensWords[n/10] + " " + smallNumberWords[n%10]
+}
+
+// spellAcronymVersions turns "GPT-5.6" into «GPT пять точка шесть» and returns
+// how many it changed.
+func spellAcronymVersions(text string) (string, int) {
+	var b strings.Builder
+	n, last := 0, 0
+	for _, m := range acronymVersionRe.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[2], m[3]
+		acr := text[start : strings.IndexAny(text[start:], "- ")+start]
+		major, _ := strconv.Atoi(text[m[4]:m[5]])
+		words := acr + " " + numberWords0to99(major)
+		if m[6] >= 0 {
+			minor := text[m[6]:m[7]]
+			words += " точка "
+			if len(minor) == 2 && minor[0] == '0' {
+				words += "ноль "
+			}
+			v, _ := strconv.Atoi(minor)
+			words += numberWords0to99(v)
+		}
+		b.WriteString(text[last:start])
+		b.WriteString(words)
+		last = end
+		n++
+	}
+	if n == 0 {
+		return text, 0
+	}
+	b.WriteString(text[last:])
+	return b.String(), n
 }
