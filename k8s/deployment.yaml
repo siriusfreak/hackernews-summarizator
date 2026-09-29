@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: summarizator
+  namespace: hackernews
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: summarizator
+  template:
+    metadata:
+      labels:
+        app: summarizator
+    spec:
+      # homeserver-ubuntu is Ready but has no route to the private registry
+      # (192.168.1.40), so a pod scheduled there sits in ImagePullBackOff while
+      # the old one keeps serving. Keep this workload off it.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - homeserver-ubuntu
+      containers:
+        - name: summarizator
+          image: registry.i.siriusfrk.ru/hackernews-summarizator:latest
+          env:
+            - name: TAVILY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: summarizator-secrets
+                  key: TAVILY_API_KEY
+            - name: NEBIUS_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: summarizator-secrets
+                  key: NEBIUS_API_KEY
+            - name: NEBIUS_MODEL
+              value: "deepseek-ai/DeepSeek-V4-Flash-0731"
+            - name: JUDGE_MODEL
+              value: "MiniMaxAI/MiniMax-M3"
+            - name: FALLBACK_MODEL
+              value: "zai-org/GLM-5.3"
+            - name: NEBIUS_BASE_URL
+              value: "https://api.tokenfactory.nebius.com/v1"
+            - name: TELEGRAM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: summarizator-secrets
+                  key: TELEGRAM_TOKEN
+            - name: TELEGRAM_CHAT_ID
+              value: "-1003742292291"
+            - name: DATABASE_URL
+              value: "postgres://postgres:postgres@postgres:5432/summarizator?sslmode=disable"
+            - name: FETCH_INTERVAL
+              value: "5m"
+            - name: TOP_N
+              value: "10"
+            - name: MAX_TOOL_CALLS
+              value: "12"
+            - name: SUMMARY_LANGUAGE
+              value: "Russian"
+            - name: SITE_BASE_URL
+              value: "https://digest.siriusfrk.ru"
+            - name: TELEGRAM_IV_RHASH
+              value: "a273a344f8e462"
+            - name: DIGEST_ENABLED
+              value: "true"
+            - name: DIGEST_AT
+              value: "06:00,20:00"
+            - name: DIGEST_TZ
+              value: "Europe/Berlin"
+            - name: TELEGRAPH_AUTHOR
+              value: "HN Digest"
+            - name: TELEGRAPH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: summarizator-secrets
+                  key: TELEGRAPH_TOKEN

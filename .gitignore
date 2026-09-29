@@ -1,0 +1,14 @@
+.env
+internal/web/dist/*
+!internal/web/dist/.gitkeep
+web/node_modules
+web/dist
+
+# Live credentials: `make deploy` applies this file from the working tree, but
+# it must never reach the repository.
+k8s/secret.yaml
+
+# Local build output and per-user settings.
+/summarizator
+.DS_Store
+.claude/settings.local.json
