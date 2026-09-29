@@ -38,8 +38,8 @@ type Message struct {
 }
 
 type User struct {
-	ID    int64  `json:"id"`
-	IsBot bool   `json:"is_bot"`
+	ID    int64 `json:"id"`
+	IsBot bool  `json:"is_bot"`
 }
 
 type Chat struct {

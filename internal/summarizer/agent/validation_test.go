@@ -4,12 +4,12 @@ import "testing"
 
 func TestHasForeignScript(t *testing.T) {
 	cases := map[string]bool{
-		"剔除нула из бюджета":        true,  // Chinese morpheme spliced into a Russian word
-		"これはテスト":                  true,  // Japanese
-		"한국어 텍스트":                 true,  // Korean
-		"Обычный русский текст":     false,
+		"剔除нула из бюджета":          true, // Chinese morpheme spliced into a Russian word
+		"これはテスト":                     true, // Japanese
+		"한국어 텍스트":                    true, // Korean
+		"Обычный русский текст":      false,
 		"Russian with API and CI/CD": false,
-		"комментариев 0":            false, // digits/Cyrillic only — not a script issue
+		"комментариев 0":             false, // digits/Cyrillic only — not a script issue
 	}
 	for in, want := range cases {
 		if got := hasForeignScript(in); got != want {

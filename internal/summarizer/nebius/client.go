@@ -58,7 +58,7 @@ Rules:
 - Start with a 1-2 sentence TL;DR
 - Then list key points from the article (use "- " for bullets)
 - Then notable opinions/insights from the comments section
-- IMPORTANT: Use ONLY plain text. NO markdown (no **, no ## , no ` + "`" + `). NO HTML tags. Use line breaks and "- " bullets for structure.
+- IMPORTANT: Use ONLY plain text. NO markdown (no **, no ## , no `+"`"+`). NO HTML tags. Use line breaks and "- " bullets for structure.
 - Be objective and informative
 - If article content seems missing or irrelevant, focus on what is available`, c.language)
 }
