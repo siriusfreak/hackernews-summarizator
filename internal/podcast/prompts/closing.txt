@@ -13,7 +13,7 @@ THE EPISODE
 
 YOUR PART: the closing of the episode.
 1. A speaks first and turns the conversation to what comes next. The hosts talk about what to watch and what is still unresolved, using the OUTRO above. A real exchange: B may doubt a forecast, A may disagree with him. Do not retell the topics.
-2. Then a short sign-off in two or three turns: one host says that {{SIGNOFF_NOTE}}; they thank the listeners once («спасибо, что слушали») and say goodbye to each other by name with «{{FAREWELL}}». Never name any other time for the next episode and never say how often the show comes out (no «через неделю», «на следующей неделе», «до завтра»). Every goodbye turn is a full sentence of at least four words, for example «Спасибо, что слушали, и {{FAREWELL}}.» No pomp, no slogans, no line said twice.
+2. Then a short sign-off in two or three turns: one host says that {{SIGNOFF_NOTE}}, and in that same turn thanks the listeners, once in the whole episode («спасибо, что слушали»). The other turns only say goodbye to each other by name with «{{FAREWELL}}» and never thank the listeners again. Never name any other time for the next episode and never say how often the show comes out (no «через неделю», «на следующей неделе», «до завтра»). Every goodbye turn is a full sentence of at least four words, for example «Было интересно, {{HOST_B}}, {{FAREWELL}}.» No pomp, no slogans, no line said twice.
 Length: {{TARGET_TURNS}} turns in total.
 
 {{RULES}}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"hackernews-summarizator/internal/podcast"
 	"hackernews-summarizator/internal/podcast/pipeline"
 	"hackernews-summarizator/internal/publisher/telegram"
+	"hackernews-summarizator/internal/research"
 	"hackernews-summarizator/internal/source"
 	"hackernews-summarizator/internal/source/hn"
 	"hackernews-summarizator/internal/store/postgres"
@@ -107,6 +109,8 @@ func runDigestLoop(ctx context.Context, gen *digest.Generator, st *postgres.Stor
 		// retell the same stories; fall back to 24h on the first run.
 		since := until.Add(-24 * time.Hour)
 
+		// Daily digests only: a story's deep dive published at 19:50 must
+		// not make the 20:00 run skip (the store's LastDigestAt ignores them).
 		last, ok, err := st.LastDigestAt(ctx)
 		if err != nil {
 			logger.Warn("digest: could not read last digest, running anyway", "err", err)
@@ -126,22 +130,23 @@ func runDigestLoop(ctx context.Context, gen *digest.Generator, st *postgres.Stor
 	}
 }
 
-// podcastShutdownWait bounds how long shutdown waits for the podcast worker to
-// hand its current job back; without the wait the job would stay claimed
-// until its lease runs out.
-const podcastShutdownWait = 20 * time.Second
+// shutdownWait bounds how long shutdown waits for the podcast and research
+// workers to hand their current jobs back; without the wait a job would stay
+// claimed until its lease runs out (45+ minutes for the podcast, 35 for a
+// research). One deadline covers both, well inside Kubernetes' default 30 s
+// grace period: each hand-back is a single write capped at 10 s.
+const shutdownWait = 20 * time.Second
 
-// startPodcast builds the podcast worker and runs it until ctx is done;
-// stopped closes when it has returned. It returns nils when the episode
-// directory cannot be created: the digest and the site must not depend on
-// the podcast.
-func startPodcast(ctx context.Context, cfg *config.Config, st *postgres.Store, judge adkmodel.LLM, pub *telegram.Client, logger *slog.Logger) (worker *podcast.Worker, stopped <-chan struct{}) {
+// newPodcastWorker builds the podcast worker. It returns nil when the episode
+// directory cannot be created: the digest, the deep dives and the site must
+// not depend on the podcast.
+func newPodcastWorker(cfg *config.Config, st *postgres.Store, judge adkmodel.LLM, pub *telegram.Client, logger *slog.Logger) *podcast.Worker {
 	if err := os.MkdirAll(cfg.PodcastDir, 0o755); err != nil {
 		logger.Error("podcast disabled: cannot create its directory", "dir", cfg.PodcastDir, "err", err)
-		return nil, nil
+		return nil
 	}
 	pl := pipeline.Build(cfg, judge, logger)
-	worker = podcast.NewWorker(podcast.WorkerConfig{
+	worker := podcast.NewWorker(podcast.WorkerConfig{
 		Dir:         cfg.PodcastDir,
 		SiteBaseURL: cfg.SiteBaseURL,
 		Show:        pl.Show,
@@ -159,33 +164,41 @@ func startPodcast(ctx context.Context, cfg *config.Config, st *postgres.Store, j
 		"writer_effort", cfg.PodcastReasoningEffort, "writer_fallback", cfg.FallbackModel,
 		"writer_fallback_effort", cfg.ReasoningEffort, "judge", cfg.JudgeModel,
 		"lookback", cfg.PodcastLookback)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		worker.Run(ctx)
-	}()
-	return worker, done
+	return worker
 }
 
-func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+// app is the service's long-running parts, wired from the configuration by
+// build and run by start. The split lets the end-to-end test run exactly
+// this wiring against a fake Bot API.
+type app struct {
+	cfg    *config.Config
+	store  *postgres.Store
+	logger *slog.Logger
 
-	cfg, err := config.Load()
-	if err != nil {
-		logger.Error("failed to load config", "err", err)
-		os.Exit(1)
-	}
+	publisher *telegram.Client
+	orch      *orchestrator.Orchestrator
+	// digest writes the daily digest and the deep dives. It is built when
+	// either is on; the daily loop only runs with DIGEST_ENABLED.
+	digest *digest.Generator
+	// podcast is nil with PODCAST_ENABLED off or an unusable PODCAST_DIR.
+	podcast *podcast.Worker
+	// research is always set: switched off it answers every press with
+	// ResearchDisabled, and it still reports the deep dives written before,
+	// so the site keeps linking them.
+	research *research.Service
+	// researchWorker is nil with RESEARCH_ENABLED off: requests stay queued
+	// until the feature is switched on again.
+	researchWorker *research.Worker
+	// bot is nil when TELEGRAM_CHAT_ID is not numeric.
+	bot *bot.Service
+	web http.Handler
+}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	st, err := postgres.NewStore(ctx, cfg.DatabaseURL)
-	if err != nil {
-		logger.Error("failed to init store", "err", err)
-		os.Exit(1)
-	}
-	defer st.Close()
+// build wires the service. Nothing runs and nothing is contacted until
+// start. tgOpts reach the Telegram client (the end-to-end test points it at
+// a fake Bot API with telegram.WithAPIBase).
+func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts ...telegram.Option) (*app, error) {
+	a := &app{cfg: cfg, store: st, logger: logger}
 
 	sources := []source.NewsSource{
 		hn.NewSource(logger),
@@ -213,52 +226,167 @@ func main() {
 
 	summarizer, err := agent.New(llm, judge, tavilyClient, cfg.SummaryLanguage, cfg.MaxToolCalls, logger)
 	if err != nil {
-		logger.Error("failed to init agent summarizer", "err", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("init agent summarizer: %w", err)
 	}
 
-	publisher := telegram.NewClient(cfg.TelegramToken, cfg.TelegramChatID, cfg.SiteBaseURL, cfg.TelegramIVRHash)
+	// The research button goes under new feed posts only when a press will
+	// be answered: the feature is on and the bot listener (the only reader
+	// of button presses) can run. A button nobody answers leaves the reader
+	// a spinner and then nothing.
+	buttons := cfg.ResearchEnabled && listenerCanRun(cfg.TelegramChatID)
+	if cfg.ResearchEnabled && !buttons {
+		logger.Warn("research: no button under feed posts, the bot listener cannot run", "chat", cfg.TelegramChatID)
+	}
+	a.publisher = telegram.NewClientWithOptions(cfg.TelegramToken, cfg.TelegramChatID, cfg.SiteBaseURL, cfg.TelegramIVRHash,
+		append([]telegram.Option{telegram.WithResearchButton(buttons)}, tgOpts...)...)
 
-	orch := orchestrator.New(sources, tavilyClient, summarizer, publisher, st, cfg.TopN, logger)
+	a.orch = orchestrator.New(sources, tavilyClient, summarizer, a.publisher, st, cfg.TopN, logger)
 
-	var podcastWorker *podcast.Worker
 	if cfg.PodcastEnabled {
-		var stopped <-chan struct{}
-		podcastWorker, stopped = startPodcast(ctx, cfg, st, judge, publisher, logger)
-		if stopped != nil {
-			// Runs before the store closes (defers are LIFO): the worker
-			// hands its current job back on the way out.
-			defer func() {
-				select {
-				case <-stopped:
-				case <-time.After(podcastShutdownWait):
-					logger.Warn("podcast worker did not stop in time")
-				}
-			}()
-		}
+		a.podcast = newPodcastWorker(cfg, st, judge, a.publisher, logger)
 	} else {
 		logger.Info("podcast disabled")
 	}
 
-	if cfg.DigestEnabled {
+	if cfg.DigestEnabled || cfg.ResearchEnabled {
 		// The digest wants long prose, not deliberation: low reasoning effort
 		// keeps the token budget for the article and cuts latency several-fold.
-		gen := digest.New(llm, judge, tavilyClient, st, publisher, cfg.SummaryLanguage, cfg.SiteBaseURL, cfg.TelegramIVRHash, logger)
-		if podcastWorker != nil {
+		a.digest = digest.New(llm, judge, tavilyClient, st, a.publisher, cfg.SummaryLanguage, cfg.SiteBaseURL, cfg.TelegramIVRHash, logger)
+		if a.podcast != nil {
 			// Start the episode right after the announcement instead of at
-			// the next poll.
-			gen.OnPublished(podcastWorker.Notify)
+			// the next poll. The one generator writes the daily digest and
+			// the deep dives, so both get their episode at once, and a deep
+			// dive's announcement promises the podcast only with this hook.
+			a.digest.OnPublished(a.podcast.Notify)
 		}
-		go runDigestLoop(ctx, gen, st, cfg, logger)
-		logger.Info("digest scheduled", "at", cfg.DigestTimes, "tz", cfg.DigestLocation.String())
 	}
+
+	var wake func()
+	if cfg.ResearchEnabled {
+		a.researchWorker = research.NewWorker(research.WorkerConfig{SiteBaseURL: cfg.SiteBaseURL},
+			st, st, a.digest, a.publisher, logger)
+		wake = a.researchWorker.Notify
+	}
+	a.research = research.NewService(research.ServiceConfig{
+		Enabled:        cfg.ResearchEnabled,
+		DailyLimit:     cfg.ResearchDailyLimit,
+		UserDailyLimit: cfg.ResearchUserDailyLimit,
+		SiteDailyLimit: cfg.ResearchSiteDailyLimit,
+	}, st, wake, logger)
 
 	// Web UI + API. The channel posts are teasers that link here. PodcastDir
 	// is passed even with the podcast off, so episodes that already exist stay
 	// playable if the feature is switched off later.
+	a.web = web.NewServer(st, a.research, web.Assets(), cfg.SiteBaseURL, cfg.PodcastDir, logger).Handler()
+
+	// On-demand bot listener — summarizes any URL posted in the configured
+	// chat and answers the research button. Disabled if TELEGRAM_CHAT_ID isn't
+	// numeric (e.g. @channelname), because we need a numeric id to match
+	// incoming Chat.ID against an allowlist.
+	a.bot, err = bot.New(a.publisher, tavilyClient, summarizer, logger, bot.WithResearch(bot.ResearchConfig{
+		Service:        a.research,
+		SiteBaseURL:    cfg.SiteBaseURL,
+		UserDailyLimit: cfg.ResearchUserDailyLimit,
+	}))
+	if err != nil {
+		logger.Warn("bot listener disabled", "err", err)
+	}
+	return a, nil
+}
+
+// listenerCanRun reports whether bot.New will accept the chat id: the
+// listener matches presses and messages against it numerically.
+func listenerCanRun(chatID string) bool {
+	_, err := strconv.ParseInt(chatID, 10, 64)
+	return err == nil
+}
+
+// start runs the background parts until ctx is done: the podcast and
+// research workers, the daily digest loop and the bot listener. The returned
+// wait blocks (up to shutdownWait) until the workers holding jobs have
+// handed them back; call it after ctx is cancelled and before the store
+// closes.
+func (a *app) start(ctx context.Context) (wait func()) {
+	var stopped []<-chan struct{}
+	run := func(fn func(context.Context)) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn(ctx)
+		}()
+		stopped = append(stopped, done)
+	}
+
+	if a.podcast != nil {
+		run(a.podcast.Run)
+	}
+	if a.researchWorker != nil {
+		run(a.researchWorker.Run)
+		a.logger.Info("research enabled", "daily_limit", a.cfg.ResearchDailyLimit,
+			"user_daily_limit", a.cfg.ResearchUserDailyLimit, "site_daily_limit", a.cfg.ResearchSiteDailyLimit,
+			"podcast", a.podcast != nil, "bot", a.bot != nil)
+	} else {
+		a.logger.Info("research disabled")
+	}
+
+	if a.cfg.DigestEnabled {
+		go runDigestLoop(ctx, a.digest, a.store, a.cfg, a.logger)
+		a.logger.Info("digest scheduled", "at", a.cfg.DigestTimes, "tz", a.cfg.DigestLocation.String())
+	}
+
+	if a.bot != nil {
+		go func() {
+			if err := a.bot.Run(ctx); err != nil && ctx.Err() == nil {
+				a.logger.Error("bot listener exited", "err", err)
+			}
+		}()
+	}
+
+	return func() {
+		deadline := time.After(shutdownWait)
+		for _, done := range stopped {
+			select {
+			case <-done:
+			case <-deadline:
+				a.logger.Warn("a worker did not stop in time; its job stays claimed until the lease runs out")
+				return
+			}
+		}
+	}
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	cfg, err := config.Load()
+	if err != nil {
+		logger.Error("failed to load config", "err", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	st, err := postgres.NewStore(ctx, cfg.DatabaseURL)
+	if err != nil {
+		logger.Error("failed to init store", "err", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+
+	a, err := build(cfg, st, logger)
+	if err != nil {
+		logger.Error("failed to wire the service", "err", err)
+		os.Exit(1)
+	}
+	// Runs before the store closes (defers are LIFO): the workers hand their
+	// current jobs back on the way out.
+	wait := a.start(ctx)
+	defer wait()
+
 	websrv := &http.Server{
 		Addr:              cfg.WebListenAddr,
-		Handler:           web.NewServer(st, web.Assets(), cfg.SiteBaseURL, cfg.PodcastDir, logger).Handler(),
+		Handler:           a.web,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -273,23 +401,9 @@ func main() {
 		_ = websrv.Shutdown(shutdownCtx)
 	}()
 
-	// On-demand bot listener — summarizes any URL posted in the configured chat.
-	// Falls back to "disabled" if TELEGRAM_CHAT_ID isn't numeric (e.g. @channelname),
-	// because we need a numeric id to match incoming Chat.ID against an allowlist.
-	listener, lerr := bot.New(publisher, tavilyClient, summarizer, logger)
-	if lerr != nil {
-		logger.Warn("bot listener disabled", "err", lerr)
-	} else {
-		go func() {
-			if err := listener.Run(ctx); err != nil && ctx.Err() == nil {
-				logger.Error("bot listener exited", "err", err)
-			}
-		}()
-	}
-
 	logger.Info("starting summarizator", "interval", cfg.FetchInterval, "topN", cfg.TopN, "maxToolCalls", cfg.MaxToolCalls, "model", cfg.NebiusModel, "judge", cfg.JudgeModel)
 
-	if err := orch.Run(ctx); err != nil {
+	if err := a.orch.Run(ctx); err != nil {
 		logger.Error("run failed", "err", err)
 	}
 
@@ -303,7 +417,7 @@ func main() {
 			return
 		case <-ticker.C:
 			logger.Info("starting scheduled run")
-			if err := orch.Run(ctx); err != nil {
+			if err := a.orch.Run(ctx); err != nil {
 				logger.Error("run failed", "err", err)
 			}
 		}

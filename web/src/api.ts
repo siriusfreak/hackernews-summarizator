@@ -60,9 +60,25 @@ export interface DigestPodcast {
   sizeBytes: number;
 }
 
+/**
+ * daily — обзор дня; story — разбор одного материала (заказывается кнопкой
+ * на странице материала или под постом в Telegram).
+ */
+export type DigestKind = 'daily' | 'story';
+
+/** Материал, которому посвящён разбор (kind === 'story'). */
+export interface DigestStoryRef {
+  source: string;
+  externalId: string;
+  /** Пустая строка, если материал не нашёлся — ссылка всё равно рабочая. */
+  title: string;
+}
+
 export interface Digest {
   id: number;
   slug: string;
+  /** Нет в ответах старого сервера — тогда это обзор дня. */
+  kind?: DigestKind;
   title: string;
   publishedAt: string;
   periodStart: string;
@@ -76,6 +92,8 @@ export interface Digest {
   next: DigestLink | null;
   /** Подкаст по выпуску; null, пока он не готов (или его не будет). */
   podcast: DigestPodcast | null;
+  /** Для разбора — его материал; для обзора дня null. */
+  story?: DigestStoryRef | null;
 }
 
 export interface Story {
@@ -92,6 +110,24 @@ export interface Story {
   score: number;
   numComments: number;
   publishedAt: string;
+}
+
+export type ResearchStatus = 'queued' | 'running' | 'done' | 'failed';
+
+/** Заявка на разбор материала: одна на материал, сколько бы её ни заказывали. */
+export interface StoryResearch {
+  status: ResearchStatus;
+  /** Slug статьи-разбора (/digests/{slug}); пустая строка, пока не готово. */
+  digestSlug: string;
+  requestedAt: string;
+}
+
+/** GET /api/stories/{source}/{externalId}: материал и состояние его разбора. */
+export interface StoryDetail extends Story {
+  /** null — разбор не заказывали (или разборы выключены). */
+  research: StoryResearch | null;
+  /** false — разборы на сервере выключены, кнопку не показываем. */
+  researchEnabled: boolean;
 }
 
 export interface TagCount {
@@ -125,10 +161,15 @@ function isAbort(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError';
 }
 
-async function request<T>(url: string, signal?: AbortSignal): Promise<T> {
+async function request<T>(
+  url: string,
+  signal?: AbortSignal,
+  method: 'GET' | 'POST' = 'GET',
+): Promise<T> {
   let response: Response;
   try {
     response = await fetch(url, {
+      method,
       signal,
       headers: { Accept: 'application/json' },
     });
@@ -209,16 +250,38 @@ export function fetchStories(
   );
 }
 
+function storyUrl(source: string, externalId: string, suffix = ''): string {
+  return buildUrl(
+    `/stories/${encodeURIComponent(source)}/${encodeURIComponent(externalId)}${suffix}`,
+  );
+}
+
 /** GET /api/stories/{source}/{externalId} */
 export function fetchStory(
   source: string,
   externalId: string,
   signal?: AbortSignal,
-): Promise<Story> {
-  return request<Story>(
-    buildUrl(`/stories/${encodeURIComponent(source)}/${encodeURIComponent(externalId)}`),
+): Promise<StoryDetail> {
+  return request<StoryDetail>(storyUrl(source, externalId), signal);
+}
+
+/**
+ * POST /api/stories/{source}/{externalId}/research — заказать разбор.
+ * 202 (заявка принята) и 200 (уже есть) отдают одно и то же: текущую заявку.
+ * Отказы приходят ApiError: 429 — дневной лимит, 404 — нет материала,
+ * 503 — разборы выключены.
+ */
+export async function requestResearch(
+  source: string,
+  externalId: string,
+  signal?: AbortSignal,
+): Promise<StoryResearch> {
+  const body = await request<{ research: StoryResearch }>(
+    storyUrl(source, externalId, '/research'),
     signal,
+    'POST',
   );
+  return body.research;
 }
 
 /** GET /api/tags?limit */

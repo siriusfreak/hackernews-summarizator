@@ -240,7 +240,7 @@ func TestDigestAnnouncement(t *testing.T) {
 		t.Error("SetDigestAnnouncement on a missing digest: want error")
 	}
 
-	// LastDigestAt keeps its meaning: the newest published_at over all digests.
+	// LastDigestAt keeps its meaning: the newest published_at of the (daily) digests.
 	setPublishedAgo(t, st, id1, time.Minute)
 	setPublishedAgo(t, st, id2, 2*time.Hour)
 	last, ok, err := st.LastDigestAt(ctx)

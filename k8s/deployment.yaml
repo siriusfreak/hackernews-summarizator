@@ -97,6 +97,16 @@ spec:
               value: "Марина,Олег"
             - name: PODCAST_SHOW_NAME
               value: "Дайджест Хакер Ньюс"
+            # Research: «🔎 Разбор и подкаст» under every new feed post and on
+            # the site's story pages — a deep dive into that one story with its
+            # own episode, replied under the post. Anyone may press, so it is
+            # capped: RESEARCH_DAILY_LIMIT (10 in any 24 h),
+            # RESEARCH_USER_DAILY_LIMIT (3 per Telegram user) and
+            # RESEARCH_SITE_DAILY_LIMIT (4 of the 10 from the site's anonymous
+            # button, so it cannot spend the channel's budget) keep their
+            # defaults.
+            - name: RESEARCH_ENABLED
+              value: "true"
           volumeMounts:
             - name: podcasts
               mountPath: /data/podcasts

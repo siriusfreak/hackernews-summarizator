@@ -12,6 +12,10 @@ import (
 	"hackernews-summarizator/internal/summarizer"
 )
 
+// pauseBetweenPosts spaces the channel posts of one run: Telegram throttles
+// a bot that posts to a channel in bursts.
+const pauseBetweenPosts = 3 * time.Second
+
 type Orchestrator struct {
 	sources    []source.NewsSource
 	fetcher    fetcher.ContentFetcher
@@ -20,6 +24,7 @@ type Orchestrator struct {
 	store      store.Store
 	topN       int
 	logger     *slog.Logger
+	pause      time.Duration // pauseBetweenPosts; shortened in tests
 }
 
 func New(
@@ -39,6 +44,7 @@ func New(
 		store:      st,
 		topN:       topN,
 		logger:     logger,
+		pause:      pauseBetweenPosts,
 	}
 }
 
@@ -81,9 +87,18 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 				continue
 			}
 
-			if err := o.publisher.Publish(ctx, summary); err != nil {
+			msgID, err := o.publisher.Publish(ctx, summary)
+			if err != nil {
 				o.logger.Error("publish failed", "story", story.ExternalID, "err", err)
 				continue
+			}
+			// The post is out: record the story even without its id (0 =
+			// unknown), or the next run would post it again. Without the id
+			// its deep dive lives on the site only.
+			summary.TelegramMsgID = msgID
+			if msgID == 0 {
+				o.logger.Warn("published without a message id; the story's deep dive will not reply to its post",
+					"story", story.ExternalID)
 			}
 
 			if err := o.store.MarkProcessed(ctx, summary); err != nil {
@@ -91,9 +106,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 				continue
 			}
 
-			o.logger.Info("story published", "id", story.ExternalID, "title", story.Title)
+			o.logger.Info("story published", "id", story.ExternalID, "title", story.Title, "message_id", msgID)
 
-			time.Sleep(3 * time.Second)
+			// Cut short by shutdown; the loop's check then returns.
+			select {
+			case <-ctx.Done():
+			case <-time.After(o.pause):
+			}
 		}
 	}
 	return nil

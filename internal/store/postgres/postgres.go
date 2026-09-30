@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,9 +9,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hackernews-summarizator/internal/domain"
+	"hackernews-summarizator/internal/store"
 )
 
 type Store struct {
@@ -123,6 +126,9 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := migratePodcasts(ctx, pool); err != nil {
 		return err
 	}
+	if err := migrateResearch(ctx, pool); err != nil {
+		return err
+	}
 
 	// The podcast queue scans digests by a published_at lookback window every
 	// couple of minutes; the podcasts side is reached through its primary key.
@@ -215,13 +221,24 @@ func (s *Store) IsProcessed(ctx context.Context, sourceName, externalID string) 
 	return exists, err
 }
 
+// MarkProcessed records a published story. The channel post's id is kept
+// (NULL when 0, "unknown"): the story's deep dive is announced as a reply to
+// it and turns its button into a link.
+//
+// No tags are stored as an empty array: the summarizer leaves Tags nil when
+// the model skips the tag line, and a NULL in the NOT NULL column failed
+// this write after the post was already out, so the next run posted the
+// story again.
 func (s *Store) MarkProcessed(ctx context.Context, summary domain.Summary) error {
+	if summary.Tags == nil {
+		summary.Tags = []string{}
+	}
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO processed_stories (source_name, external_id, title, article_url, discuss_url, summary, processed_at, score, num_comments, tags)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		`INSERT INTO processed_stories (source_name, external_id, title, article_url, discuss_url, summary, processed_at, score, num_comments, tags, tg_message_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULLIF($11::bigint, 0))
 		 ON CONFLICT (source_name, external_id) DO NOTHING`,
 		summary.SourceName, summary.StoryID, summary.Title, summary.ArticleURL, summary.DiscussURL, summary.Text, summary.GeneratedAt,
-		summary.Score, summary.NumComments, summary.Tags,
+		summary.Score, summary.NumComments, summary.Tags, summary.TelegramMsgID,
 	)
 	return err
 }
@@ -258,20 +275,40 @@ func (s *Store) RecentSummaries(ctx context.Context, since, until time.Time, lim
 
 // SaveDigest records a published digest: it both tells us whether a scheduled
 // run already happened (the process may restart between runs) and stores the
-// article the site serves. It returns the new row's id.
+// article the site serves. It returns the new row's id. A story's deep dive
+// is a digest of kind story; the partial unique index keeps it to one per
+// story, which SaveDigest reports as store.ErrStoryDigestExists.
 func (s *Store) SaveDigest(ctx context.Context, d domain.Digest) (int64, error) {
+	kind := cmp.Or(d.Kind, domain.DigestDaily)
+	switch kind {
+	case domain.DigestDaily:
+		if d.StorySource != "" || d.StoryExternalID != "" {
+			return 0, fmt.Errorf("save digest %q: a daily digest names no story (got %s/%s)", d.Slug, d.StorySource, d.StoryExternalID)
+		}
+	case domain.DigestStory:
+		if d.StorySource == "" || d.StoryExternalID == "" {
+			return 0, fmt.Errorf("save digest %q: a story digest needs its story's source and id", d.Slug)
+		}
+	default:
+		return 0, fmt.Errorf("save digest %q: unknown kind %q", d.Slug, d.Kind)
+	}
 	sources, err := json.Marshal(d.Sources)
 	if err != nil {
 		return 0, fmt.Errorf("marshal sources: %w", err)
 	}
 	var id int64
 	err = s.pool.QueryRow(ctx,
-		`INSERT INTO digests (period_start, period_end, title, url, slug, article, sources)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`INSERT INTO digests (period_start, period_end, title, url, slug, article, sources, kind, story_source, story_external_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), NULLIF($10, ''))
 		 RETURNING id`,
 		d.PeriodStart, d.PeriodEnd, d.Title, d.URL, d.Slug, d.Article, sources,
+		kind, d.StorySource, d.StoryExternalID,
 	).Scan(&id)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation && pgErr.ConstraintName == storyDigestIndex {
+			return 0, fmt.Errorf("save digest of story %s/%s: %w", d.StorySource, d.StoryExternalID, store.ErrStoryDigestExists)
+		}
 		return 0, err
 	}
 	return id, nil
@@ -304,17 +341,19 @@ func (s *Store) SlugTaken(ctx context.Context, slug string) (bool, error) {
 
 // --- Queries backing the web UI ---
 
-const digestCols = `id, slug, title, article, url, sources, period_start, period_end, published_at, announce_message_id`
+const digestCols = `id, slug, title, article, url, sources, period_start, period_end, published_at, announce_message_id,
+	kind, story_source, story_external_id`
 
 func scanDigest(row interface {
 	Scan(dest ...any) error
 }) (domain.Digest, error) {
 	var d domain.Digest
-	var slug *string
+	var slug, storySource, storyID *string
 	var raw []byte
 	var announce *int64
 	if err := row.Scan(&d.ID, &slug, &d.Title, &d.Article, &d.URL, &raw,
-		&d.PeriodStart, &d.PeriodEnd, &d.PublishedAt, &announce); err != nil {
+		&d.PeriodStart, &d.PeriodEnd, &d.PublishedAt, &announce,
+		&d.Kind, &storySource, &storyID); err != nil {
 		return domain.Digest{}, err
 	}
 	if slug != nil {
@@ -323,6 +362,12 @@ func scanDigest(row interface {
 	if announce != nil {
 		d.AnnounceMessageID = *announce
 	}
+	if storySource != nil {
+		d.StorySource = *storySource
+	}
+	if storyID != nil {
+		d.StoryExternalID = *storyID
+	}
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &d.Sources)
 	}
@@ -330,15 +375,18 @@ func scanDigest(row interface {
 }
 
 // ListDigests returns one page of the archive, newest first, plus the total.
+// The archive is the daily digests: a story's deep dive is reached from its
+// story, and a run of them would push the dailies off the first page.
 func (s *Store) ListDigests(ctx context.Context, limit, offset int) ([]domain.Digest, int, error) {
 	var total int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM digests WHERE slug IS NOT NULL`).Scan(&total); err != nil {
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM digests WHERE slug IS NOT NULL AND kind = $1`, domain.DigestDaily).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT `+digestCols+` FROM digests WHERE slug IS NOT NULL
-		  ORDER BY published_at DESC LIMIT $1 OFFSET $2`, limit, offset)
+		`SELECT `+digestCols+` FROM digests WHERE slug IS NOT NULL AND kind = $3
+		  ORDER BY published_at DESC LIMIT $1 OFFSET $2`, limit, offset, domain.DigestDaily)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -355,19 +403,24 @@ func (s *Store) ListDigests(ctx context.Context, limit, offset int) ([]domain.Di
 	return out, total, rows.Err()
 }
 
-// DigestBySlug returns one digest together with its archive neighbours.
+// DigestBySlug returns one digest together with its archive neighbours: the
+// previous and next daily digests. A story's deep dive is not part of that
+// sequence and gets none; nor is it anyone's neighbour.
 func (s *Store) DigestBySlug(ctx context.Context, slug string) (domain.Digest, *domain.DigestRef, *domain.DigestRef, error) {
 	d, err := scanDigest(s.pool.QueryRow(ctx, `SELECT `+digestCols+` FROM digests WHERE slug = $1`, slug))
 	if err != nil {
 		return domain.Digest{}, nil, nil, err
+	}
+	if d.IsStory() {
+		return d, nil, nil, nil
 	}
 
 	neighbour := func(cmp, order string) *domain.DigestRef {
 		var r domain.DigestRef
 		err := s.pool.QueryRow(ctx,
 			`SELECT slug, title FROM digests
-			  WHERE slug IS NOT NULL AND published_at `+cmp+` $1
-			  ORDER BY published_at `+order+` LIMIT 1`, d.PublishedAt).Scan(&r.Slug, &r.Title)
+			  WHERE slug IS NOT NULL AND kind = $2 AND published_at `+cmp+` $1
+			  ORDER BY published_at `+order+` LIMIT 1`, d.PublishedAt, domain.DigestDaily).Scan(&r.Slug, &r.Title)
 		if err != nil {
 			return nil
 		}
@@ -416,15 +469,28 @@ func (s *Store) ListStories(ctx context.Context, f domain.StoryFilter) ([]domain
 	return out, total, rows.Err()
 }
 
-// StoryByID returns a single story summary.
+// StoryByID returns a single story summary, with the channel post it went out
+// as (TelegramMsgID, 0 when unknown). A missing story is an error wrapping
+// store.ErrNotFound (and pgx.ErrNoRows).
 func (s *Store) StoryByID(ctx context.Context, source, externalID string) (domain.Summary, error) {
 	var m domain.Summary
+	var tgMsg *int64
 	err := s.pool.QueryRow(ctx,
-		`SELECT source_name, external_id, title, article_url, discuss_url, summary, score, num_comments, tags, processed_at
+		`SELECT source_name, external_id, title, article_url, discuss_url, summary, score, num_comments, tags, processed_at,
+		        tg_message_id
 		   FROM processed_stories WHERE source_name = $1 AND external_id = $2`, source, externalID).
 		Scan(&m.SourceName, &m.StoryID, &m.Title, &m.ArticleURL, &m.DiscussURL,
-			&m.Text, &m.Score, &m.NumComments, &m.Tags, &m.GeneratedAt)
-	return m, err
+			&m.Text, &m.Score, &m.NumComments, &m.Tags, &m.GeneratedAt, &tgMsg)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Summary{}, fmt.Errorf("story %s/%s: %w (%w)", source, externalID, store.ErrNotFound, err)
+	}
+	if err != nil {
+		return domain.Summary{}, fmt.Errorf("load story %s/%s: %w", source, externalID, err)
+	}
+	if tgMsg != nil {
+		m.TelegramMsgID = *tgMsg
+	}
+	return m, nil
 }
 
 // TopTags returns the most used tags for the feed's filter.
@@ -448,10 +514,14 @@ func (s *Store) TopTags(ctx context.Context, limit int) ([]domain.TagCount, erro
 	return out, rows.Err()
 }
 
-// LastDigestAt returns when the most recent digest was published.
+// LastDigestAt returns when the most recent daily digest was published. Only
+// the dailies count: the schedule skips a run within its dedup window of the
+// last one, so a story's deep dive published at 19:50 would otherwise cancel
+// the 20:00 digest, and it would shift the next window's start as well.
 func (s *Store) LastDigestAt(ctx context.Context) (time.Time, bool, error) {
 	var t time.Time
-	err := s.pool.QueryRow(ctx, `SELECT published_at FROM digests ORDER BY published_at DESC LIMIT 1`).Scan(&t)
+	err := s.pool.QueryRow(ctx,
+		`SELECT published_at FROM digests WHERE kind = $1 ORDER BY published_at DESC LIMIT 1`, domain.DigestDaily).Scan(&t)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return time.Time{}, false, nil

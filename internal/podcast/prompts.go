@@ -26,7 +26,11 @@ type promptSet struct {
 	// speechRules is the ПРАВИЛА block of rules.txt, reused in the fix prompt
 	// so a rewritten line obeys the same measured TTS rules as the original.
 	speechRules string
-	targets     promptTargets
+	// openingDaily and openingStory are step 2 of the opening (what the
+	// episode is about), the one instruction that differs between a daily
+	// review and a one-story deep dive; the framings carry them.
+	openingDaily, openingStory string
+	targets                    promptTargets
 }
 
 // promptTargets are the per-segment length targets ("6 to 8" turns …). The
@@ -60,7 +64,7 @@ func loadPrompts() (promptSet, error) {
 	for name, dst := range map[string]*string{
 		"header.txt": &p.header, "opening.txt": &p.opening, "section.txt": &p.section,
 		"closing.txt": &p.closing, "rules.txt": &p.rules, "judge.txt": &p.judge, "fix.txt": &p.fix,
-		"glossary.txt": &p.glossary,
+		"glossary.txt": &p.glossary, "opening_daily.txt": &p.openingDaily, "opening_story.txt": &p.openingStory,
 	} {
 		s, err := read(name)
 		if err != nil {
@@ -68,6 +72,10 @@ func loadPrompts() (promptSet, error) {
 		}
 		*dst = s
 	}
+	// The opening steps are inserted into opening.txt mid-list, where the
+	// file's own final newline would add a blank line.
+	p.openingDaily = strings.TrimRight(p.openingDaily, "\n")
+	p.openingStory = strings.TrimRight(p.openingStory, "\n")
 	raw, err := read("targets.json")
 	if err != nil {
 		return promptSet{}, err

@@ -176,8 +176,12 @@ func TestWriteUsesOneGlossaryForTheWholeEpisode(t *testing.T) {
 	if st.GlossaryItems != 4 || st.GlossaryKept != 2 {
 		t.Errorf("glossary items %d, kept %d", st.GlossaryItems, st.GlossaryKept)
 	}
+	// The refused DAWO is asked about once more, with the reason; answered
+	// the same way again, it stays dropped (no one capital run of two
+	// letters to spell out).
 	gp := writer.promptsContaining("ITEMS:")
-	if len(gp) != 1 || !strings.HasSuffix(strings.TrimSpace(gp[0]), "ITEMS:\nMuse\nMessages\nGooglebook OS\nDAWO") {
+	if len(gp) != 2 || !strings.HasSuffix(strings.TrimSpace(gp[0]), "ITEMS:\nMuse\nMessages\nGooglebook OS\nDAWO") ||
+		!strings.Contains(gp[1], "ITEMS:\nDAWO\n\nYour previous answers for these items were refused:\n- DAWO: your answer «Да ВО» was refused (capital syllable ВО)") {
 		t.Fatalf("glossary prompts = %d: %q", len(gp), gp)
 	}
 
@@ -229,5 +233,130 @@ func TestWriteWithoutAGlossaryWhenTheCallFails(t *testing.T) {
 	}
 	if p := writer.promptsContaining("topic 1 of 2")[0]; !strings.Contains(p, "Muse от Мета") {
 		t.Error("without a glossary the section keeps the source's Latin name")
+	}
+}
+
+// glossaryRetryLLM answers the first glossary call with first and every
+// later one with retry.
+func glossaryRetryLLM(first, retry string) *scriptFakeLLM {
+	n := 0
+	return &scriptFakeLLM{name: "writer", reply: func(prompt string) (string, genai.FinishReason, error) {
+		n++
+		if n == 1 {
+			return first, genai.FinishReasonStop, nil
+		}
+		return retry, genai.FinishReasonStop, nil
+	}}
+}
+
+// A refused name gets one more call, told why; one still refused as a
+// capital syllable is spelled out with English letter names. Either way the
+// episode has one spelling for it instead of one per segment (the 49884363
+// E2E spoke ArcGIS four ways).
+func TestGlossaryRetriesRefusedNames(t *testing.T) {
+	const article = "Ключ ArcGIS от компании Esri открыл карту. Flock Safety и FLOCK SAFETY — одно и то же."
+	cases := []struct {
+		name        string
+		first       string
+		retry       string
+		wantArcGIS  string
+		wantCalls   int
+		wantRetried string // the retry prompt's refusal line for ArcGIS
+	}{
+		{
+			name:        "the retry is accepted",
+			first:       "ArcGIS|Арк ГИС\nEsri|Эсри\nFlock Safety|Флок Сейфти",
+			retry:       "ArcGIS|Арк Гис",
+			wantArcGIS:  "Арк Гис",
+			wantCalls:   2,
+			wantRetried: "- ArcGIS: your answer «Арк ГИС» was refused (capital syllable ГИС)",
+		},
+		{
+			name:        "refused twice: spelled out without the model",
+			first:       "ArcGIS|Арк ГИС\nEsri|Эсри\nFlock Safety|Флок Сейфти",
+			retry:       "ArcGIS|Арк ГИС",
+			wantArcGIS:  "Арк Джи Ай Эс",
+			wantCalls:   2,
+			wantRetried: "- ArcGIS: your answer «Арк ГИС» was refused",
+		},
+		{
+			name:        "the retry fails: the first answer is spelled out",
+			first:       "ArcGIS|Арк ГИС\nEsri|Эсри\nFlock Safety|Флок Сейфти",
+			retry:       "",
+			wantArcGIS:  "Арк Джи Ай Эс",
+			wantCalls:   2,
+			wantRetried: "- ArcGIS: your answer «Арк ГИС» was refused",
+		},
+		{
+			name:        "not answered at first",
+			first:       "Esri|Эсри\nFlock Safety|Флок Сейфти",
+			retry:       "ArcGIS|Арк Джи Ай Эс",
+			wantArcGIS:  "Арк Джи Ай Эс",
+			wantCalls:   2,
+			wantRetried: "- ArcGIS: you gave no answer for it.",
+		},
+		{
+			name:       "nothing refused: no second call",
+			first:      "ArcGIS|Арк Джи Ай Эс\nEsri|Эсри\nFlock Safety|Флок Сейфти",
+			wantArcGIS: "Арк Джи Ай Эс",
+			wantCalls:  1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			llm := glossaryRetryLLM(tc.first, tc.retry)
+			if tc.retry == "" {
+				n := 0
+				llm.reply = func(string) (string, genai.FinishReason, error) {
+					n++
+					if n == 1 {
+						return tc.first, genai.FinishReasonStop, nil
+					}
+					return "", "", errors.New("provider down")
+				}
+			}
+			w := NewWriter(llm, nil, scriptTestShow, "Russian", scriptTestLogger())
+			var st WriteStats
+			names := w.glossary(context.Background(), "s", "", article, &st)
+			if got, _ := names.forScript("ключе ArcGIS"); got != "ключе "+tc.wantArcGIS {
+				t.Errorf("ArcGIS spoken as %q, want %q", got, "ключе "+tc.wantArcGIS)
+			}
+			if len(llm.calls) != tc.wantCalls || st.WriterCalls != tc.wantCalls {
+				t.Errorf("%d calls (stats %d), want %d", len(llm.calls), st.WriterCalls, tc.wantCalls)
+			}
+			if tc.wantCalls > 1 {
+				retry := llm.calls[1]
+				if !strings.Contains(retry, tc.wantRetried) {
+					t.Errorf("retry prompt lacks %q:\n%s", tc.wantRetried, retry)
+				}
+				// Only the refused name is asked about: not the kept ones,
+				// and not a case variant of a kept one.
+				items := retry[strings.Index(retry, "ITEMS:"):]
+				if strings.Contains(items, "Esri") || strings.Contains(items, "FLOCK SAFETY") {
+					t.Errorf("retry asks about more than the refused names:\n%s", items)
+				}
+			}
+		})
+	}
+}
+
+func TestSpellCapitalSyllable(t *testing.T) {
+	cases := []struct {
+		item, spoken, reason string
+		want                 string
+		ok                   bool
+	}{
+		{"ArcGIS", "Арк ГИС", "capital syllable ГИС", "Арк Джи Ай Эс", true},
+		{"PostgreSQL", "Постгре СКЛ", "capital syllable СКЛ", "Постгре Эс Кью Эл", true},
+		{"DAWO", "Да ВО", "capital syllable ВО", "", false},         // no two-letter capital run
+		{"GISandSQL", "Гис СКЛ", "capital syllable СКЛ", "", false}, // two runs of three: which one?
+		{"MyGIS", "Май ГИС", "capital syllable ГИС", "Май Джи Ай Эс", true},
+		{"ArcGIS", "Арк Гис", "single letters", "", false}, // another reason
+	}
+	for _, tc := range cases {
+		got, ok := spellCapitalSyllable(tc.item, glossaryRefusal{tc.reason, tc.spoken})
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%s «%s»: got %q %v, want %q %v", tc.item, tc.spoken, got, ok, tc.want, tc.ok)
+		}
 	}
 }

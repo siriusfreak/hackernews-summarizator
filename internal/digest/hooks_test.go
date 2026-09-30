@@ -48,6 +48,7 @@ type fakeDigestStore struct {
 	saveErr     error
 	announceErr error
 	saved       domain.Digest
+	onSave      func() // runs once the digest is saved (e.g. a SIGTERM landing then)
 }
 
 func (f *fakeDigestStore) RecentSummaries(ctx context.Context, since, until time.Time, limit int) ([]domain.Summary, error) {
@@ -67,10 +68,17 @@ func (f *fakeDigestStore) SaveDigest(ctx context.Context, d domain.Digest) (int6
 		return 0, f.saveErr
 	}
 	f.saved = d
+	if f.onSave != nil {
+		f.onSave()
+	}
 	return 42, nil
 }
 
 func (f *fakeDigestStore) SetDigestAnnouncement(ctx context.Context, digestID, messageID int64) error {
+	if err := ctx.Err(); err != nil { // as pgx does on a cancelled context
+		f.log.add("announce-aborted %v", err)
+		return err
+	}
 	f.log.add("announce %d %d", digestID, messageID)
 	return f.announceErr
 }
@@ -89,6 +97,10 @@ type fakePublisher struct {
 }
 
 func (f *fakePublisher) PublishDigest(ctx context.Context, text string) (int64, error) {
+	if err := ctx.Err(); err != nil { // as net/http does on a cancelled request
+		f.log.add("publish-aborted %v", err)
+		return 0, err
+	}
 	f.log.add("publish")
 	if f.publishErr != nil {
 		return 0, f.publishErr
@@ -97,6 +109,10 @@ func (f *fakePublisher) PublishDigest(ctx context.Context, text string) (int64, 
 }
 
 func (f *fakePublisher) Pin(ctx context.Context, messageID int64) error {
+	if err := ctx.Err(); err != nil {
+		f.log.add("pin-aborted %v", err)
+		return err
+	}
 	f.log.add("pin %d", messageID)
 	return nil
 }
@@ -160,6 +176,25 @@ func TestRunStoresAnnouncementAndFiresHook(t *testing.T) {
 				t.Errorf("saved digest looks wrong: slug=%q article=%.80q", st.saved.Slug, st.saved.Article)
 			}
 		})
+	}
+}
+
+// A cancel landing right after the save (SIGTERM in a rolling update) must
+// not leave the stored digest unannounced: nothing announces it later.
+func TestRunAnnouncesAfterTheContextIsCancelled(t *testing.T) {
+	log := &eventLog{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st := &fakeDigestStore{log: log, onSave: cancel}
+	g := New(scriptedLLM{}, nil, nil, st, &fakePublisher{log: log}, "Russian", "https://digest.example", "",
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	g.OnPublished(func() { log.add("hook") })
+	until := time.Now()
+	if err := g.Run(ctx, until.Add(-24*time.Hour), until); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if want := []string{"save", "publish", "announce 42 777", "pin 777", "hook"}; !slices.Equal(log.events, want) {
+		t.Errorf("events = %q, want %q", log.events, want)
 	}
 }
 

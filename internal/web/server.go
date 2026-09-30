@@ -31,18 +31,31 @@ type Store interface {
 	DigestPodcast(ctx context.Context, digestID int64) (domain.Podcast, bool, error)
 }
 
+// Research is the deep-dive service as the site sees it: Request records a
+// request (a DB write; the research runs in its own worker), Status reads the
+// current one for a story.
+type Research interface {
+	Request(ctx context.Context, source, id, via string, requesterID int64) (domain.ResearchRequest, domain.ResearchOutcome, error)
+	Status(ctx context.Context, source, id string) (domain.ResearchRequest, bool, error)
+}
+
 type Server struct {
-	store   Store
-	assets  fs.FS
-	baseURL string
+	store Store
+	// research is nil when the feature is off: POST .../research answers 503
+	// and a story's "research" is null.
+	research Research
+	assets   fs.FS
+	baseURL  string
 	// podcastDir holds the rendered MP3s; "" turns the /podcasts route and the
 	// digest's "podcast" field off.
 	podcastDir string
 	logger     *slog.Logger
 }
 
-func NewServer(st Store, assets fs.FS, baseURL, podcastDir string, logger *slog.Logger) *Server {
-	return &Server{store: st, assets: assets, baseURL: baseURL, podcastDir: podcastDir, logger: logger}
+// NewServer builds the site. research may be nil to turn the deep dives off
+// (see researchEnabled for a service that is present but switched off).
+func NewServer(st Store, research Research, assets fs.FS, baseURL, podcastDir string, logger *slog.Logger) *Server {
+	return &Server{store: st, research: research, assets: assets, baseURL: baseURL, podcastDir: podcastDir, logger: logger}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -52,6 +65,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/digests/{slug}", s.getDigest)
 	mux.HandleFunc("GET /api/stories", s.listStories)
 	mux.HandleFunc("GET /api/stories/{source}/{id}", s.getStory)
+	mux.HandleFunc("POST /api/stories/{source}/{id}/research", s.requestResearch)
+	// Any other method gets a JSON 405 here instead of falling through to
+	// the SPA's "/" and answering an API call with index.html.
+	mux.HandleFunc("/api/stories/{source}/{id}/research", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "разбор заказывается POST-запросом"})
+	})
 	mux.HandleFunc("GET /api/tags", s.listTags)
 	if s.podcastDir != "" {
 		// Both patterns are more specific than "/", so an episode (or a 404 for
@@ -142,9 +162,14 @@ func (s *Server) getDigest(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusNotFound, "дайджест не найден", err)
 		return
 	}
+	kind := d.Kind
+	if kind == "" {
+		kind = domain.DigestDaily
+	}
 	writeJSON(w, http.StatusOK, digestDetail{
 		ID:          d.ID,
 		Slug:        d.Slug,
+		Kind:        kind,
 		Title:       d.Title,
 		PublishedAt: d.PublishedAt,
 		PeriodStart: d.PeriodStart,
@@ -154,7 +179,28 @@ func (s *Server) getDigest(w http.ResponseWriter, r *http.Request) {
 		Prev:        toRef(prev),
 		Next:        toRef(next),
 		Podcast:     s.podcastFor(r.Context(), d.ID),
+		Story:       s.storyRefFor(r.Context(), d),
 	})
+}
+
+// storyRefFor names the story a deep dive is about, so its page can link
+// back. The title is decoration: when the lookup fails the link still works,
+// so the ref is returned without it instead of failing the article.
+func (s *Server) storyRefFor(ctx context.Context, d domain.Digest) *storyRef {
+	if !d.IsStory() || d.StorySource == "" || d.StoryExternalID == "" {
+		return nil
+	}
+	ref := &storyRef{Source: d.StorySource, ExternalID: d.StoryExternalID}
+	m, err := s.store.StoryByID(ctx, d.StorySource, d.StoryExternalID)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.logger.Warn("web: story of a deep dive not found", "digest_id", d.ID,
+				"source", d.StorySource, "id", d.StoryExternalID, "err", err)
+		}
+		return ref
+	}
+	ref.Title = m.Title
+	return ref
 }
 
 // podcastFor describes the digest's episode for the page, or nil when there is
@@ -270,7 +316,120 @@ func (s *Server) getStory(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusNotFound, "материал не найден", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toStory(m))
+	writeJSON(w, http.StatusOK, storyDetail{
+		storyItem:       toStory(m),
+		Research:        s.researchFor(r.Context(), m.SourceName, m.StoryID),
+		ResearchEnabled: s.researchEnabled(),
+	})
+}
+
+// researchEnabled says whether the page should offer the order button. A
+// service that reports Enabled() (research.Service does) is asked: switched
+// off, it still answers Status, so the deep dives written before stay linked,
+// while a button would only earn a 503.
+func (s *Server) researchEnabled() bool {
+	if s.research == nil {
+		return false
+	}
+	if e, ok := s.research.(interface{ Enabled() bool }); ok {
+		return e.Enabled()
+	}
+	return true
+}
+
+// researchFor is the story's research request for the page, or nil when
+// there is none. Like the podcast, it is an extra: a failed lookup shows the
+// "order" button (a press then reports the real state) instead of failing
+// the story.
+func (s *Server) researchFor(ctx context.Context, source, id string) *researchState {
+	if s.research == nil {
+		return nil
+	}
+	req, ok, err := s.research.Status(ctx, source, id)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.logger.Warn("web: research lookup failed", "source", source, "id", id, "err", err)
+		}
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	return toResearchState(req)
+}
+
+// Messages for the research endpoint's refusals. The site shows them as is,
+// so they are sentences, not log lines.
+const (
+	msgResearchLimited  = "На сегодня лимит разборов исчерпан — попробуйте завтра."
+	msgResearchDisabled = "Разборы сейчас выключены."
+	msgResearchFailed   = "Не получилось принять заявку — попробуйте чуть позже."
+	msgResearchForeign  = "Разбор заказывается со страницы материала."
+)
+
+// requestResearch orders a deep dive of a story from the site. The call is a
+// DB write; the page then polls GET /api/stories/{source}/{id} for progress.
+// A request from the site carries no user: the site's own daily cap and the
+// global one apply to it (see research.Service.Request). A POST another
+// site's page made the visitor's browser send is refused (crossSite).
+func (s *Server) requestResearch(w http.ResponseWriter, r *http.Request) {
+	source, id := r.PathValue("source"), r.PathValue("id")
+	if s.research == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": msgResearchDisabled})
+		return
+	}
+	if s.crossSite(r) {
+		s.logger.Warn("web: cross-site research request refused", "source", source, "id", id,
+			"origin", r.Header.Get("Origin"), "sec_fetch_site", r.Header.Get("Sec-Fetch-Site"))
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": msgResearchForeign})
+		return
+	}
+	req, outcome, err := s.research.Request(r.Context(), source, id, domain.ResearchViaSite, 0)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, msgResearchFailed, err)
+		return
+	}
+	s.logger.Info("web: research requested", "source", source, "id", id, "outcome", outcome.String(), "status", req.Status)
+
+	switch outcome {
+	case domain.ResearchCreated:
+		writeJSON(w, http.StatusAccepted, researchResponse{Research: toResearchState(req)})
+	case domain.ResearchExisting:
+		if req.Status == domain.ResearchDone && req.DigestSlug == "" {
+			// The page needs the slug to link the article; Status joins it
+			// in, the request's own answer may not.
+			if st, ok, err := s.research.Status(r.Context(), source, id); err == nil && ok {
+				req = st
+			}
+		}
+		writeJSON(w, http.StatusOK, researchResponse{Research: toResearchState(req)})
+	case domain.ResearchLimited, domain.ResearchUserLimited:
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": msgResearchLimited})
+	case domain.ResearchUnknownStory:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "материал не найден"})
+	case domain.ResearchDisabled:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": msgResearchDisabled})
+	default:
+		s.fail(w, r, http.StatusInternalServerError, msgResearchFailed, fmt.Errorf("unexpected research outcome %s", outcome))
+	}
+}
+
+// crossSite reports a request sent by a browser on behalf of another site's
+// page. The research POST needs no body, so it is a CORS "simple request"
+// that any page can make its visitors' browsers send without a preflight,
+// spending the site's research budget in their name. Browsers mark such
+// requests: Sec-Fetch-Site is "same-origin" only for the site's own pages
+// (the Vite dev proxy included), and Origin names the page that sent it.
+// A request with neither (curl, a script) is not a browser's and passes:
+// the caps, not this check, bound what it can do.
+func (s *Server) crossSite(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
+		return site != "same-origin"
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return !strings.EqualFold(strings.TrimRight(origin, "/"), s.siteBaseURL(r))
+	}
+	return false
 }
 
 func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
@@ -306,6 +465,7 @@ type digestListItem struct {
 type digestDetail struct {
 	ID          int64     `json:"id"`
 	Slug        string    `json:"slug"`
+	Kind        string    `json:"kind"` // "daily" | "story"
 	Title       string    `json:"title"`
 	PublishedAt time.Time `json:"publishedAt"`
 	PeriodStart time.Time `json:"periodStart"`
@@ -315,6 +475,39 @@ type digestDetail struct {
 	Prev        *ref      `json:"prev"`
 	Next        *ref      `json:"next"`
 	Podcast     *podcast  `json:"podcast"`
+	// Story is the story a "story" digest (a deep dive) is about; null for
+	// a daily digest.
+	Story *storyRef `json:"story"`
+}
+
+type storyRef struct {
+	Source     string `json:"source"`
+	ExternalID string `json:"externalId"`
+	Title      string `json:"title"`
+}
+
+// storyDetail is GET /api/stories/{source}/{id}: the list item plus the
+// research state, which the list leaves out (one lookup per row).
+type storyDetail struct {
+	storyItem
+	Research *researchState `json:"research"`
+	// ResearchEnabled lets the page hide the "order" button when the
+	// feature is off instead of offering a press that can only fail.
+	ResearchEnabled bool `json:"researchEnabled"`
+}
+
+type researchState struct {
+	Status      string    `json:"status"`     // queued | running | done | failed
+	DigestSlug  string    `json:"digestSlug"` // "" until done
+	RequestedAt time.Time `json:"requestedAt"`
+}
+
+type researchResponse struct {
+	Research *researchState `json:"research"`
+}
+
+func toResearchState(r domain.ResearchRequest) *researchState {
+	return &researchState{Status: r.Status, DigestSlug: r.DigestSlug, RequestedAt: r.RequestedAt}
 }
 
 type podcast struct {

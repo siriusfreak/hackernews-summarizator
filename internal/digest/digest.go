@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -43,15 +44,35 @@ const (
 	minSectionWords = 220
 )
 
+// postSaveTimeout bounds what runs after a digest is saved: the channel
+// announcement, its stored id and (for the daily digest) the pin. Those run
+// detached from the caller's context, because the digest is committed and a
+// cancel then (SIGTERM in a rolling update, the research job's deadline)
+// would leave it unannounced with nothing to announce it later. 20 s fits two
+// Telegram calls under the client's 10 s HTTP timeout, a 429 retry included,
+// and the shutdown's 20 s wait.
+const postSaveTimeout = 20 * time.Second
+
 type Publisher interface {
 	PublishDigest(ctx context.Context, text string) (int64, error)
 	Pin(ctx context.Context, messageID int64) error
+	// AnnounceReply posts html as a reply to the channel post replyTo and
+	// returns the reply's message id: a story's deep dive is announced under
+	// the post of the story itself.
+	AnnounceReply(ctx context.Context, replyTo int64, html string) (int64, error)
+}
+
+// webClient is the part of the Tavily client the generator uses; the story
+// deep dive's tests fake it.
+type webClient interface {
+	Search(ctx context.Context, query string, maxResults int) ([]tavily.SearchResult, error)
+	Extract(ctx context.Context, urls []string) ([]tavily.ExtractResult, error)
 }
 
 type Generator struct {
 	llm         adkmodel.LLM
 	judge       adkmodel.LLM
-	tavily      *tavily.Client
+	web         webClient // nil: no web research, no fresh fetch
 	store       store.DigestStore
 	telegram    Publisher
 	language    string
@@ -75,10 +96,9 @@ func New(
 	ivRHash string,
 	logger *slog.Logger,
 ) *Generator {
-	return &Generator{
+	g := &Generator{
 		llm:         llm,
 		judge:       judge,
-		tavily:      tavilyClient,
 		store:       st,
 		telegram:    tg,
 		language:    language,
@@ -86,14 +106,20 @@ func New(
 		ivRHash:     ivRHash,
 		logger:      logger,
 	}
+	// A nil *tavily.Client stored in the interface would not compare equal
+	// to nil, and the research step would call through it.
+	if tavilyClient != nil {
+		g.web = tavilyClient
+	}
+	return g
 }
 
 // OnPublished registers fn to run after each digest is saved, whether or not
 // its channel announcement then succeeds: the podcast worker hooks in here to
 // start at once instead of waiting for its next poll, and a digest whose
 // announcement failed still deserves a podcast (posted standalone). fn runs
-// synchronously at the end of Run, so it must not block. Register hooks
-// before the first Run; a nil fn is ignored.
+// synchronously at the end of Run and RunStory, so it must not block. Register
+// hooks before the first run; a nil fn is ignored.
 func (g *Generator) OnPublished(fn func()) {
 	if fn != nil {
 		g.onPublished = append(g.onPublished, fn)
@@ -111,6 +137,9 @@ type outlineSection struct {
 	Focus   string `json:"focus"`
 	Stories []int  `json:"stories"`
 	Query   string `json:"query"`
+	// Angle is a deep dive's: "facts", "discussion" or "context" (see
+	// discussionRule). The daily outline has none.
+	Angle string `json:"angle"`
 }
 
 // Run builds and publishes one digest for the [since, until) window.
@@ -132,46 +161,13 @@ func (g *Generator) Run(ctx context.Context, since, until time.Time) error {
 	}
 	g.logger.Info("digest: outline ready", "title", ol.Title, "sections", len(ol.Sections))
 
-	var body strings.Builder
-	var written []string
-	var recaps []string
-
-	for i, sec := range ol.Sections {
-		text, err := g.writeSection(ctx, ol, sec, stories, recaps)
-		if err != nil {
-			g.logger.Warn("digest: section failed, skipping", "heading", sec.Heading, "err", err)
-			continue
-		}
-		written = append(written, sec.Heading)
-		// Later sections get the actual prose of earlier ones, not just their
-		// headings — with headings alone the model re-explains the same facts.
-		recaps = append(recaps, fmt.Sprintf("### %s\n%s", sec.Heading, truncate(oneLine(text), 900)))
-		body.WriteString("## " + sec.Heading + "\n\n")
-		body.WriteString(text + "\n\n")
-		g.logger.Info("digest: section written", "n", i+1, "heading", sec.Heading, "words", len(strings.Fields(text)))
-	}
-
-	if len(written) == 0 {
-		return fmt.Errorf("digest: no sections were written")
-	}
-
-	intro, err := g.writeIntro(ctx, ol, recaps)
+	art, err := g.writeArticle(ctx, dailyGenre, ol, func(sec outlineSection, recaps []string) (string, error) {
+		return g.writeSection(ctx, ol, sec, stories, recaps)
+	})
 	if err != nil {
-		g.logger.Warn("digest: intro failed, using lead", "err", err)
-		intro = ol.Lead
+		return err
 	}
-	intro = stripEchoedTitle(intro, ol.Title)
-
-	outro, err := g.writeOutro(ctx, ol, recaps)
-	if err != nil {
-		g.logger.Warn("digest: outro failed, omitting", "err", err)
-		outro = ""
-	}
-
-	article := intro + "\n\n" + body.String()
-	if outro != "" {
-		article += "## Что это значит дальше\n\n" + outro + "\n"
-	}
+	intro, article := art.intro, art.text
 
 	slug, err := g.uniqueSlug(ctx, until)
 	if err != nil {
@@ -189,6 +185,7 @@ func (g *Generator) Run(ctx context.Context, since, until time.Time) error {
 		Sources:     sourceLinks(citedStories(ol, stories)),
 		PeriodStart: since,
 		PeriodEnd:   until,
+		Kind:        domain.DigestDaily,
 	}
 	id, err := g.store.SaveDigest(ctx, d)
 	if err != nil {
@@ -198,6 +195,10 @@ func (g *Generator) Run(ctx context.Context, since, until time.Time) error {
 	// Deferred so the hooks run after the announcement id is stored (the
 	// podcast replies to it) and still run when announcing fails.
 	defer g.firePublished()
+	// The digest is committed: announce it even if ctx is cancelled now (see
+	// postSaveTimeout).
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postSaveTimeout)
+	defer cancel()
 
 	announce := fmt.Sprintf("%s<b>%s</b>\n\n%s\n\n<a href=\"%s\">Читать полностью →</a>",
 		tglink.PreviewAnchor(url, g.ivRHash), escapeHTML(ol.Title), escapeHTML(shortSummary(intro)), url)
@@ -220,9 +221,78 @@ func (g *Generator) Run(ctx context.Context, since, until time.Time) error {
 		g.logger.Warn("digest: published but could not pin", "err", err, "message_id", msgID)
 	}
 
-	g.logger.Info("digest: done", "url", url, "sections", len(written))
+	g.logger.Info("digest: done", "url", url, "sections", art.sections)
 	return nil
 }
+
+// article is the assembled text of a digest or a deep dive.
+type article struct {
+	intro    string // the opening, also the source of the announcement's teaser
+	text     string // intro, "## " sections and the "## Что это значит дальше" outro
+	sections int    // sections actually written
+}
+
+// writeArticle writes the sections of ol one by one with write, then the
+// intro and the outro, and assembles the plain-text article both kinds share
+// (the site renders it and the podcast writer splits it on "## "). A failed
+// section is skipped; no section at all is an error.
+func (g *Generator) writeArticle(ctx context.Context, gen genre, ol outline, write func(sec outlineSection, recaps []string) (string, error)) (article, error) {
+	var body strings.Builder
+	var written []string
+	var recaps []string
+
+	for i, sec := range ol.Sections {
+		text, err := write(sec, recaps)
+		if err != nil {
+			g.logger.Warn("digest: section failed, skipping", "heading", sec.Heading, "err", err)
+			continue
+		}
+		written = append(written, sec.Heading)
+		// Later sections get the actual prose of earlier ones, not just their
+		// headings — with headings alone the model re-explains the same facts.
+		recaps = append(recaps, fmt.Sprintf("### %s\n%s", sec.Heading, truncate(oneLine(text), gen.recapRunes)))
+		body.WriteString("## " + sec.Heading + "\n\n")
+		body.WriteString(text + "\n\n")
+		g.logger.Info("digest: section written", "n", i+1, "heading", sec.Heading, "words", len(strings.Fields(text)))
+	}
+
+	if len(written) == 0 {
+		return article{}, fmt.Errorf("digest: no sections were written")
+	}
+
+	intro, err := g.writeIntro(ctx, gen, ol, recaps)
+	if err != nil {
+		g.logger.Warn("digest: intro failed, using lead", "err", err)
+		intro = ol.Lead
+	} else if checked, ok := g.checkFraming(ctx, "opening", intro, recaps); ok {
+		intro = checked
+	} else {
+		g.logger.Warn("digest: intro still states what the sections do not, using lead")
+		intro = ol.Lead
+	}
+	intro = stripEchoedTitle(intro, ol.Title)
+
+	outro, err := g.writeOutro(ctx, gen, ol, recaps)
+	if err != nil {
+		g.logger.Warn("digest: outro failed, omitting", "err", err)
+		outro = ""
+	} else if checked, ok := g.checkFraming(ctx, "closing section", outro, recaps); ok {
+		outro = checked
+	} else {
+		g.logger.Warn("digest: outro still states what the sections do not, omitting")
+		outro = ""
+	}
+
+	text := intro + "\n\n" + body.String()
+	if outro != "" {
+		text += outroHeading + "\n\n" + outro + "\n"
+	}
+	return article{intro: intro, text: text, sections: len(written)}, nil
+}
+
+// outroHeading opens the closing block. The podcast writer recognises the
+// outro by it (internal/podcast/article.go), so both kinds must use it.
+const outroHeading = "## Что это значит дальше"
 
 func (g *Generator) firePublished() {
 	for _, fn := range g.onPublished {
@@ -331,7 +401,12 @@ Today's stories:
 	if err != nil {
 		return outline{}, err
 	}
+	return parseOutline(raw, "Главное за день")
+}
 
+// parseOutline reads the outline JSON, tolerating text around it. An empty
+// title becomes defaultTitle.
+func parseOutline(raw, defaultTitle string) (outline, error) {
 	var ol outline
 	if err := json.Unmarshal([]byte(raw), &ol); err != nil {
 		extracted, ok := extractJSON(raw)
@@ -346,7 +421,7 @@ Today's stories:
 		return outline{}, fmt.Errorf("outline has no sections")
 	}
 	if strings.TrimSpace(ol.Title) == "" {
-		ol.Title = "Главное за день"
+		ol.Title = defaultTitle
 	}
 	return ol, nil
 }
@@ -356,15 +431,106 @@ func (g *Generator) writeSection(ctx context.Context, ol outline, sec outlineSec
 	if strings.TrimSpace(material) == "" {
 		return "", fmt.Errorf("no material for section")
 	}
+	return g.composeSection(ctx, dailyGenre, ol, sec, material, g.research(ctx, sec.Query), recaps)
+}
 
-	research := g.research(ctx, sec.Query)
+// genre is the wording that differs between the daily review and a deep dive
+// into one story. Everything else in the prompts — the facts rule, the
+// Russian style, the formatting, the grounding check — is the house style
+// both share, kept in one place (factsRules, russianStyleRules,
+// formattingRules) so the two kinds cannot drift apart.
+type genre struct {
+	// kind names the text in each prompt's first line ("a long-form daily
+	// tech review").
+	kind string
+	// craft is the "What makes this good" line between the mechanism line
+	// and the disagreement line.
+	craft string
+	// disagree is the "What makes this good" line on the community's
+	// disagreements. A deep dive sets it per section (see discussionRule).
+	disagree string
+	// dateRule is the facts rule about dating events.
+	dateRule string
+	// attributionRule, when set, ends the facts rules (it starts with a new
+	// line and "- ").
+	attributionRule string
+	// checkAttributions makes the grounding check also report words put in
+	// someone's mouth (see storyGroundingPrompt).
+	checkAttributions bool
+	// materialHeading introduces a section's material.
+	materialHeading string
+	// expandHint ends the list of what a too-short section may go deeper into.
+	expandHint string
+	// introBrief is what the ~95-word opening sets up.
+	introBrief string
+	// recapRunes is how much of each written section the later sections
+	// (and the intro and outro) are shown.
+	recapRunes int
+}
 
+// dailyGenre is the twice-a-day review of many stories. Its section prompts
+// and grounding check are the ones the daily digest has always sent, byte
+// for byte; its opening and closing share the deep dive's framing rules and
+// check (framing.go), since nothing checked either kind's before.
+var dailyGenre = genre{
+	kind:            "long-form daily tech review",
+	craft:           "Connect the stories in this section to each other — show the pattern, the tension, or the disagreement.",
+	disagree:        "Where the community disagreed, present the strongest version of both sides.",
+	dateRule:        "Do not date events. This digest covers the last 24 hours; only mention a date if the material states it.",
+	materialHeading: "Material from today's stories:",
+	expandHint:      "how the stories in this section relate to each other",
+	introBrief:      "Set up the connecting thread across these sections and why it matters.",
+	recapRunes:      900,
+}
+
+// factsRules is the house rule on facts, a format string: the genre's
+// dateRule fills its %s, and a literal percent sign is written %%. Prompting
+// alone cut fabrications sharply but not to zero, which is why the grounding
+// check runs after it.
+const factsRules = `FACTS — THE HARDEST RULE (violating it is worse than writing a bland section):
+- Every number, date, version, price, parameter count, benchmark name, bug ID, person and company
+  name you write MUST appear verbatim in the material below. If it is not there, you may NOT state it.
+- Never invent identifiers that look citable: bug tracker IDs, CVE numbers, bounty amounts, model
+  names, benchmark names, institutional attributions. A missing detail is fine; a fabricated one is not.
+- Do not derive numbers ("about 17 600 actions", "roughly 30%%") — approximation of an invented figure
+  is still invention. Use only figures present in the material.
+- %s
+- If two pieces of material disagree, say so instead of silently picking one.
+- When you have no specifics for a claim, write the claim without them rather than inventing support.`
+
+// russianStyleRules is the house style for Russian prose, the same for
+// every kind of article.
+const russianStyleRules = `RUSSIAN STYLE (the audience are Russian-speaking engineers; machine-translated prose is unacceptable):
+- Write as a Russian tech author writes, not as a translation. If a phrase reads like it was carried
+  over word-for-word from English, rewrite it.
+- Never leave English words untranslated in running text (months, "frontier", "core", "report").
+  Use the adopted Russian term, or the russified loanword people actually say (деплой, опенсорс,
+  пулл-реквест, файн-тюнинг), or keep only short abbreviations as-is (API, CI/CD, PR, DRAM).
+- Do not coin loanwords that do not exist in Russian ("харнесс", "триажер", "пет-репозиторий",
+  "человеконаписанные", "пост-тренировка"). If unsure a word exists, use a plain Russian phrase.
+- Keep terminology consistent inside the section — do not alternate "ядро"/"core" or "продакшн"/"продакшен".
+- Banned as clichés: "как ни странно", "стоит отметить", "по обе стороны баррикад", "разложить по полочкам",
+  "общая нить", "не фича, а среда", "демократизируют", "тому подтверждение".
+- Do not end the section with a grand aphorism summarizing the industry. Stop when the facts stop.`
+
+// formattingRules keeps the article plain text: the site renders it as is,
+// and the podcast writer splits it on "## " headings. The %s is the language.
+const formattingRules = `Formatting:
+- Plain text only. NO markdown bold/italic, NO backticks, NO HTML.
+- Separate paragraphs with a blank line. You may use "- " bullets sparingly (max one short list).
+- You may use "### " for a sub-heading if the section really needs one.
+- SCRIPT: Cyrillic and Latin letters only. Never output Chinese, Japanese or Korean characters.
+- Write in %s.`
+
+// composeSection writes one section from its material and web research,
+// expands a truncated one, and runs the grounding check.
+func (g *Generator) composeSection(ctx context.Context, gen genre, ol outline, sec outlineSection, material, research string, recaps []string) (string, error) {
 	covered := "(это первая секция статьи)"
 	if len(recaps) > 0 {
 		covered = strings.Join(recaps, "\n\n")
 	}
 
-	prompt := fmt.Sprintf(`You are writing ONE section of a long-form daily tech review in %s.
+	prompt := fmt.Sprintf(`You are writing ONE section of a %s in %s.
 
 Article title: %s
 Section heading: %s
@@ -379,44 +545,21 @@ Write ~%d words. This is the body of the section — do NOT repeat the heading, 
 
 What makes this good:
 - Explain the WHY and the mechanism, not just what happened. The reader wants to understand, not to be told.
-- Connect the stories in this section to each other — show the pattern, the tension, or the disagreement.
-- Where the community disagreed, present the strongest version of both sides.
+- %s
+- %s
 - Plain, confident prose. No hype, no "в эпоху ИИ", no filler transitions, no meta-commentary.
 
-FACTS — THE HARDEST RULE (violating it is worse than writing a bland section):
-- Every number, date, version, price, parameter count, benchmark name, bug ID, person and company
-  name you write MUST appear verbatim in the material below. If it is not there, you may NOT state it.
-- Never invent identifiers that look citable: bug tracker IDs, CVE numbers, bounty amounts, model
-  names, benchmark names, institutional attributions. A missing detail is fine; a fabricated one is not.
-- Do not derive numbers ("about 17 600 actions", "roughly 30%%") — approximation of an invented figure
-  is still invention. Use only figures present in the material.
-- Do not date events. This digest covers the last 24 hours; only mention a date if the material states it.
-- If two pieces of material disagree, say so instead of silently picking one.
-- When you have no specifics for a claim, write the claim without them rather than inventing support.
-
-RUSSIAN STYLE (the audience are Russian-speaking engineers; machine-translated prose is unacceptable):
-- Write as a Russian tech author writes, not as a translation. If a phrase reads like it was carried
-  over word-for-word from English, rewrite it.
-- Never leave English words untranslated in running text (months, "frontier", "core", "report").
-  Use the adopted Russian term, or the russified loanword people actually say (деплой, опенсорс,
-  пулл-реквест, файн-тюнинг), or keep only short abbreviations as-is (API, CI/CD, PR, DRAM).
-- Do not coin loanwords that do not exist in Russian ("харнесс", "триажер", "пет-репозиторий",
-  "человеконаписанные", "пост-тренировка"). If unsure a word exists, use a plain Russian phrase.
-- Keep terminology consistent inside the section — do not alternate "ядро"/"core" or "продакшн"/"продакшен".
-- Banned as clichés: "как ни странно", "стоит отметить", "по обе стороны баррикад", "разложить по полочкам",
-  "общая нить", "не фича, а среда", "демократизируют", "тому подтверждение".
-- Do not end the section with a grand aphorism summarizing the industry. Stop when the facts stop.
-
-Formatting:
-- Plain text only. NO markdown bold/italic, NO backticks, NO HTML.
-- Separate paragraphs with a blank line. You may use "- " bullets sparingly (max one short list).
-- You may use "### " for a sub-heading if the section really needs one.
-- SCRIPT: Cyrillic and Latin letters only. Never output Chinese, Japanese or Korean characters.
-- Write in %s.
-
-Material from today's stories:
 %s
-%s`, g.language, ol.Title, sec.Heading, sec.Focus, covered, wordsPerSection, g.language, material, research)
+
+%s
+
+%s
+
+%s
+%s
+%s`, gen.kind, g.language, ol.Title, sec.Heading, sec.Focus, covered, wordsPerSection, gen.craft, gen.disagree,
+		fmt.Sprintf(factsRules, gen.dateRule)+gen.attributionRule, russianStyleRules, fmt.Sprintf(formattingRules, g.language),
+		gen.materialHeading, material, research)
 
 	// Models intermittently return an empty completion; one retry recovers the
 	// section instead of leaving a hole in the article.
@@ -453,8 +596,8 @@ You produced this draft, but it is far too short (%d words instead of ~%d):
 
 Rewrite it at the required length. Do not pad with filler or restate the same point in new words —
 go deeper: mechanisms, concrete numbers, the strongest counter-argument, what it changes in practice,
-and how the stories in this section relate to each other. Keep the same formatting rules.`,
-			prompt, n, wordsPerSection, text))
+and %s. Keep the same formatting rules.`,
+			prompt, n, wordsPerSection, text, gen.expandHint))
 		if eerr != nil {
 			g.logger.Warn("digest: expansion failed, keeping short section", "heading", sec.Heading, "err", eerr)
 		} else if !textguard.HasForeignScript(expanded) && len(strings.Fields(expanded)) > n {
@@ -462,7 +605,7 @@ and how the stories in this section relate to each other. Keep the same formatti
 		}
 	}
 
-	text = g.stripUngroundedClaims(ctx, sec, material, research, text)
+	text = g.stripUngroundedClaims(ctx, gen, sec, material, research, text)
 
 	return strings.TrimSpace(text), nil
 }
@@ -474,8 +617,13 @@ and how the stories in this section relate to each other. Keep the same formatti
 // fabrications sharply — but not to zero: the model still likes to add a
 // confident comparison attributed to a source that does not exist. A separate
 // model doing the checking catches what the writer cannot see in itself.
-// Failures here are non-fatal: we keep the original text rather than lose the section.
-func (g *Generator) stripUngroundedClaims(ctx context.Context, sec outlineSection, material, research, text string) string {
+// A failed check keeps the section. A rewrite that fails or comes back short
+// is tried once more, then the flagged sentences are cut out mechanically
+// (dropClaimSentences) rather than shipped: in the 49884363 E2E the one
+// fabrication the checker caught reached the article and the podcast because
+// a short rewrite (1 in 4 replays of that prompt returned only the corrected
+// paragraph) was answered by keeping the original.
+func (g *Generator) stripUngroundedClaims(ctx context.Context, gen genre, sec outlineSection, material, research, text string) string {
 	if g.judge == nil {
 		return text
 	}
@@ -506,6 +654,9 @@ MATERIAL:
 
 SECTION:
 %s`, material, research, text)
+	if gen.checkAttributions {
+		checkPrompt = fmt.Sprintf(storyGroundingPrompt, material, research, text)
+	}
 
 	raw, err := g.completeWith(ctx, g.judge, checkPrompt)
 	if err != nil {
@@ -514,7 +665,11 @@ SECTION:
 	}
 
 	var parsed struct {
-		Unsupported []string `json:"unsupported"`
+		Unsupported   []string `json:"unsupported"`
+		Misattributed []struct {
+			Who   string `json:"who"`
+			Quote string `json:"quote"`
+		} `json:"misattributed"`
 	}
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		extracted, ok := extractJSON(raw)
@@ -534,18 +689,33 @@ SECTION:
 	if dropped := len(parsed.Unsupported) - len(claims); dropped > 0 {
 		g.logger.Info("digest: ignoring flags without checkable specifics", "heading", sec.Heading, "dropped", dropped)
 	}
-	if len(claims) == 0 {
-		return text
-	}
-
-	g.logger.Info("digest: removing ungrounded claims", "heading", sec.Heading, "count", len(claims), "claims", claims)
 
 	var list strings.Builder
 	for _, c := range claims {
 		list.WriteString("- " + c + "\n")
 	}
+	flagged := claims
+	if gen.checkAttributions {
+		// A misattribution carries no digit, so filterCheckable would drop
+		// it; its precision is a named person and a quote that is really in
+		// the section.
+		for _, m := range parsed.Misattributed {
+			who, quote := strings.TrimSpace(m.Who), strings.TrimSpace(m.Quote)
+			if who == "" || !containsClaim(text, quote) {
+				g.logger.Info("digest: ignoring a misattribution flag", "heading", sec.Heading, "who", who, "quote", quote)
+				continue
+			}
+			fmt.Fprintf(&list, "- «%s» — attributed to %s, but %s did not say or write it\n", quote, who, who)
+			flagged = append(flagged, quote)
+		}
+	}
+	if len(flagged) == 0 {
+		return text
+	}
 
-	fixed, err := g.complete(ctx, fmt.Sprintf(`Below is a section of your article. A fact-checker found these claims are NOT supported by the source material:
+	g.logger.Info("digest: removing ungrounded claims", "heading", sec.Heading, "count", len(flagged), "claims", flagged)
+
+	rewrite := fmt.Sprintf(`Below is a section of your article. A fact-checker found these claims are NOT supported by the source material:
 
 %s
 Rewrite the section removing or defusing every one of them. Delete the unsupported specific, or restate
@@ -554,20 +724,85 @@ Keep everything else intact: same language, same structure, same length, same fo
 (plain text, no markdown, no HTML, Cyrillic and Latin script only).
 
 SECTION:
-%s`, list.String(), text))
-	if err != nil {
-		g.logger.Warn("digest: rewrite after grounding check failed, keeping original", "heading", sec.Heading, "err", err)
-		return text
+%s`, list.String(), text)
+	for try := 1; try <= 2; try++ {
+		fixed, err := g.complete(ctx, rewrite)
+		if err != nil {
+			g.logger.Warn("digest: rewrite after grounding check failed", "heading", sec.Heading, "err", err)
+			break
+		}
+		fixed = strings.TrimSpace(fixed)
+		// A rewrite that collapses the section is worse than the claim we were removing.
+		if fixed == "" || textguard.HasForeignScript(fixed) || len(strings.Fields(fixed)) < len(strings.Fields(text))/2 {
+			g.logger.Warn("digest: rewrite looked degenerate", "heading", sec.Heading, "try", try,
+				"words", len(strings.Fields(fixed)), "was", len(strings.Fields(text)))
+			continue
+		}
+		return fixed
 	}
-
-	fixed = strings.TrimSpace(fixed)
-	// A rewrite that collapses the section is worse than the claim we were removing.
-	if fixed == "" || textguard.HasForeignScript(fixed) || len(strings.Fields(fixed)) < len(strings.Fields(text))/2 {
-		g.logger.Warn("digest: rewrite looked degenerate, keeping original", "heading", sec.Heading)
-		return text
-	}
-	return fixed
+	return g.dropFlagged(sec.Heading, text, flagged)
 }
+
+// dropFlagged is the fallback when no usable rewrite came back: the sentences
+// carrying the flagged claims go, the rest of the section stays. Flags that
+// cannot be found in the section (the checker paraphrased) are logged and
+// stay; with none found, or nothing left, the section is kept as it was.
+func (g *Generator) dropFlagged(heading, text string, claims []string) string {
+	out, dropped, missing := dropClaimSentences(text, claims)
+	for _, c := range missing {
+		g.logger.Warn("digest: flagged claim not found in section", "heading", heading, "claim", c)
+	}
+	if dropped == 0 || out == "" {
+		g.logger.Warn("digest: rewrite unusable and nothing could be cut; keeping the section", "heading", heading)
+		return text
+	}
+	g.logger.Info("digest: rewrite unusable, dropped flagged sentences", "heading", heading, "dropped", dropped,
+		"words", len(strings.Fields(out)), "was", len(strings.Fields(text)))
+	return out
+}
+
+// storyGroundingPrompt is a deep dive's grounding check: the daily check's
+// "unsupported" list, plus a "misattributed" list. A deep dive's discussion
+// section is built from «X предлагает / как замечает X», which the daily
+// check leaves alone by design (analysis and argument are the author's), and
+// words were put in real people's mouths: the 49883471 run credited the
+// commenter jimmyjazz14 with a compiler analogy he never used and Newport
+// with subpoenas, oaths and document requests his article never mentions,
+// and the podcast quoted both («Именно так он и говорит»). Asking for a named
+// "who" caught the Newport case 2 of 2 in a probe where a name-based filter
+// on the "unsupported" list dropped it.
+const storyGroundingPrompt = `You are fact-checking a section of an article against the ONLY material its author was given.
+Fill two lists.
+
+1. "unsupported": hard, checkable specifics. Check ONLY numbers, percentages, dates, versions, parameter counts,
+prices, bug/CVE identifiers, benchmark names, and source attributions ("по данным X", "в обзоре X", "согласно X").
+For this list, do NOT report any of the following — they are the author's job, not yours:
+- analysis, interpretation, opinion, or argument ("этот аргумент звучит уже не как эстетика")
+- transitions and connective sentences ("Внешние исследователи тоже вооружились моделями")
+- references back to other sections of the same article
+- general industry background that needs no source
+Report a claim ONLY when it carries such a specific AND the material contains no basis for it: not the
+figure, not a paraphrase, not the same fact in different units or rounding. Quote the smallest fragment
+that contains the unsupported specific, not the whole paragraph. When in doubt, leave it out.
+
+2. "misattributed": words put in someone's mouth. Every «X говорит / предлагает / сравнивает / замечает»,
+«формулировка X», «как пишет X», and every sentence that develops X's position as X's, must match what X
+wrote in the material (X is a commenter in the discussion, the article's author, or anyone the material
+quotes). An analogy, example, proposal or concrete detail credited to X that X did not use is a
+misattribution even without a number. The author's own argument, marked as the author's («можно добавить»,
+«продолжая эту мысль»), is not. "who" is the person as the section names them; "quote" is the exact
+fragment of the section that credits them with it.
+
+Respond with ONLY valid JSON, no other text:
+{"unsupported": ["exact quote from the section", "..."], "misattributed": [{"who": "name as in the section", "quote": "exact quote from the section"}]}
+Empty lists mean everything checks out.
+
+MATERIAL:
+%s
+%s
+
+SECTION:
+%s`
 
 // attributionRe matches a claim that leans on a source, which is the shape the
 // writer fabricates most confidently ("в обзоре OpenRouter …").
@@ -587,31 +822,33 @@ func filterCheckable(claims []string) []string {
 	return out
 }
 
-func (g *Generator) writeIntro(ctx context.Context, ol outline, recaps []string) (string, error) {
-	prompt := fmt.Sprintf(`Write the opening of a long-form daily tech review in %s.
+func (g *Generator) writeIntro(ctx context.Context, gen genre, ol outline, recaps []string) (string, error) {
+	prompt := fmt.Sprintf(`Write the opening of a %s in %s.
 
 Title: %s
 
 THE ARTICLE AS ACTUALLY WRITTEN (these are the only topics that exist in it):
 %s
 
-~95 words, 2 paragraphs. Set up the connecting thread across these sections and why it matters.
+~95 words, 2 paragraphs. %s
 - Promise ONLY what the sections above actually deliver. Do not announce topics that are not there,
   and do not promise to "separate the turning points from the noise" unless the text does that.
 - Do not list the sections mechanically, and do not describe the article's own structure.
 - Every specific you mention must already appear in the sections above. Invent nothing.
+- Do not characterise a company or person in a way the sections do not (e.g. «подставная»), and do not
+  turn what the sections say may happen into something that already happened.
 - Start directly with the first sentence. Do NOT print the title, a heading, or a restatement of the
   title as your first line — the title is already displayed above your text.
 - Natural Russian, not a translation: no calques, no untranslated English words, no clichés
   ("стоит отметить", "как ни странно", "разложить по полочкам").
 Plain text, no markdown, no HTML. Cyrillic and Latin script only. Write in %s.`,
-		g.language, ol.Title, strings.Join(recaps, "\n\n"), g.language)
+		gen.kind, g.language, ol.Title, strings.Join(recaps, "\n\n"), gen.introBrief, g.language)
 
 	return g.completeClean(ctx, prompt)
 }
 
-func (g *Generator) writeOutro(ctx context.Context, ol outline, recaps []string) (string, error) {
-	prompt := fmt.Sprintf(`Write the closing section of a long-form daily tech review in %s.
+func (g *Generator) writeOutro(ctx context.Context, gen genre, ol outline, recaps []string) (string, error) {
+	prompt := fmt.Sprintf(`Write the closing section of a %s in %s.
 
 Title: %s
 
@@ -622,9 +859,13 @@ THE ARTICLE AS ACTUALLY WRITTEN:
 - Concrete and forward-looking. Do not re-summarize what was said above, and do not end on a
   grand aphorism about the industry.
 - Name no facts, numbers or dates that do not already appear above.
+- Do not characterise a company or person in a way the sections do not, and do not turn what the
+  sections say may happen into something that already happened.
+- A forecast is a condition or an open question, not a named decisive event, and it introduces no
+  object (logs, hearings, documents) the sections do not mention.
 - Natural Russian, no calques, no clichés.
 Do not use a heading. Plain text, no markdown, no HTML. Cyrillic and Latin script only. Write in %s.`,
-		g.language, ol.Title, strings.Join(recaps, "\n\n"), g.language)
+		gen.kind, g.language, ol.Title, strings.Join(recaps, "\n\n"), g.language)
 
 	return g.completeClean(ctx, prompt)
 }
@@ -632,14 +873,55 @@ Do not use a heading. Plain text, no markdown, no HTML. Cyrillic and Latin scrip
 // research pulls extra background for a section. Failures are non-fatal — the
 // section is still written from the day's own material.
 func (g *Generator) research(ctx context.Context, query string) string {
-	if g.tavily == nil || strings.TrimSpace(query) == "" {
-		return ""
+	return formatResearch(g.search(ctx, query))
+}
+
+// search runs one web search for a section's query; nil on failure or when
+// there is no web client.
+func (g *Generator) search(ctx context.Context, query string) []tavily.SearchResult {
+	if g.web == nil || strings.TrimSpace(query) == "" {
+		return nil
 	}
-	results, err := g.tavily.Search(ctx, query, 4)
+	results, err := g.web.Search(ctx, query, 4)
 	if err != nil {
 		g.logger.Warn("digest: research search failed", "query", query, "err", err)
-		return ""
+		return nil
 	}
+	kept := results[:0:0]
+	for _, r := range results {
+		if socialPost(r.URL) {
+			g.logger.Info("digest: skipping a social-network result", "query", query, "url", r.URL)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	return kept
+}
+
+// socialHosts are the social networks whose pages search results may be. A
+// post there is one person's say, not background, and it would be listed as
+// a deep dive's source: the 49884363 E2E put a personal Facebook post under
+// «Источники» of an article about surveillance. Filtered where results are
+// collected, so they reach neither the writer nor the list.
+var socialHosts = []string{"facebook.com", "instagram.com", "x.com", "twitter.com", "tiktok.com", "linkedin.com", "threads.net"}
+
+func socialPost(link string) bool {
+	u, err := url.Parse(strings.TrimSpace(link))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, h := range socialHosts {
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return true
+		}
+	}
+	return false
+}
+
+// formatResearch renders search results as the background block of a
+// section prompt; "" when there are none.
+func formatResearch(results []tavily.SearchResult) string {
 	if len(results) == 0 {
 		return ""
 	}
@@ -647,6 +929,20 @@ func (g *Generator) research(ctx context.Context, query string) string {
 	b.WriteString("\nAdditional background from the web (use it to add depth; cite nothing verbatim):\n")
 	for _, r := range results {
 		b.WriteString(fmt.Sprintf("- %s (%s): %s\n", r.Title, r.URL, truncate(r.Content, 700)))
+	}
+	return b.String()
+}
+
+// numberedResearch is formatResearch with each result numbered, so the check
+// of which results a deep dive's section drew on (usedResults) can name them.
+func numberedResearch(results []tavily.SearchResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\nAdditional background from the web (use it to add depth; cite nothing verbatim):\n")
+	for i, r := range results {
+		fmt.Fprintf(&b, "- [%d] %s (%s): %s\n", i+1, r.Title, r.URL, truncate(r.Content, 700))
 	}
 	return b.String()
 }

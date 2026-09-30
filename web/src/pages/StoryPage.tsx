@@ -1,6 +1,7 @@
 import { Link, useParams } from 'react-router-dom';
 import { fetchStory } from '../api';
 import { PlainText } from '../components/PlainText';
+import { ResearchBlock } from '../components/ResearchBlock';
 import { ErrorState, Loading } from '../components/States';
 import { StoryMeta } from '../components/StoryRow';
 import { TagLinks } from '../components/Tags';
@@ -71,6 +72,9 @@ export function StoryPage() {
       {data.tldr && <p className="story-tldr">{data.tldr}</p>}
 
       <PlainText text={stripLeadingTldr(data.summary, data.tldr)} />
+
+      {/* key: у другого материала своя заявка — состояние блока с нуля. */}
+      <ResearchBlock key={data.id} story={data} />
     </article>
   );
 }

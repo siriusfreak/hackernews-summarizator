@@ -153,7 +153,8 @@ func run(ctx context.Context, logger *slog.Logger, slug, outDir, scriptFile stri
 	if res.Duration > 0 {
 		rep.RunesPerMin = float64(rep.Runes) / res.Duration.Minutes()
 	}
-	rep.Caption = podcast.EpisodeCaption(d.Title, d.URL, pl.Show, res.Duration)
+	// The caption the worker would post: a deep dive's is worded for one story.
+	rep.Caption = podcast.FramingFor(d.Kind).Caption(d.Title, d.URL, pl.Show, res.Duration)
 	rep.TotalSec = time.Since(start).Seconds()
 	if err != nil {
 		rep.Error = err.Error()

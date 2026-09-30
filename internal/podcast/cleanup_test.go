@@ -1,6 +1,7 @@
 package podcast
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -287,5 +288,103 @@ func TestCleanupSignoffScope(t *testing.T) {
 	}
 	if st.FarewellsFixed != 2 {
 		t.Errorf("farewells fixed = %d", st.FarewellsFixed)
+	}
+}
+
+func TestDropListenerThanks(t *testing.T) {
+	cases := []struct {
+		in, want string
+		ok       bool
+	}{
+		// The observed second goodbyes (phase-2 E2E, research_49883471, the
+		// 2026-09-29 daily).
+		{"Спасибо, что слушали, и до следующего выпуска, Марина.", "До следующего выпуска, Марина.", true},
+		{"Спасибо, что слушали, и до следующего выпуска, Олег.", "До следующего выпуска, Олег.", true},
+		{"Спасибо, что слушали, и до вечера, Марина. Увидимся.", "До вечера, Марина. Увидимся.", true},
+		{"И тебе спасибо, Олег. Спасибо, что слушали нас сегодня, до вечера.", "И тебе спасибо, Олег. До вечера.", true},
+		{"Олег, спасибо, что слушали нас, до встречи в следующем выпуске.", "Олег, до встречи в следующем выпуске.", true},
+		{"Текст разбора на сайте, спасибо, что слушали.", "Текст разбора на сайте.", true},
+		// Nothing to remove, or nothing would be left.
+		{"Было интересно, Олег, до следующего выпуска.", "Было интересно, Олег, до следующего выпуска.", false},
+		{"Спасибо, что слушали.", "Спасибо, что слушали.", false},
+		{"Спасибо, что слушали, пока.", "Спасибо, что слушали, пока.", false},
+		// Not the thanks to the listeners.
+		{"Спасибо, что выслушали меня, Марина, до вечера.", "Спасибо, что выслушали меня, Марина, до вечера.", false},
+	}
+	for _, tc := range cases {
+		got, ok := dropListenerThanks(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%q: got %q %v, want %q %v", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// Only a sign-off turn after the first thanks loses them: a single thanks,
+// a «спасибо» before the sign-off and the first thanks itself stay.
+func TestDedupeListenerThanks(t *testing.T) {
+	w := NewWriter(&scriptFakeLLM{}, nil, scriptTestShow, "Russian", scriptTestLogger())
+	closing := func(turns ...string) []Segment {
+		seg := Segment{}
+		for i, text := range turns {
+			seg.Turns = append(seg.Turns, Turn{Host: i % 2, Text: text})
+		}
+		return []Segment{{Turns: []Turn{{Text: "Спасибо, что слушали, это из первой темы."}}}, seg}
+	}
+	texts := func(segs []Segment) []string {
+		var out []string
+		for _, s := range segs {
+			for _, t := range s.Turns {
+				out = append(out, t.Text)
+			}
+		}
+		return out
+	}
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+		n    int
+	}{
+		{
+			name: "the phase-2 E2E ending",
+			in: []string{"Марина, текст разбора со ссылками на источники есть на сайте, так?",
+				"Да, всё со ссылками на сайте. Спасибо, что слушали, и до следующего выпуска.",
+				"Спасибо, что слушали, и до следующего выпуска, Марина."},
+			want: []string{"Марина, текст разбора со ссылками на источники есть на сайте, так?",
+				"Да, всё со ссылками на сайте. Спасибо, что слушали, и до следующего выпуска.",
+				"До следующего выпуска, Марина."},
+			n: 1,
+		},
+		{
+			name: "a single thanks is left alone (the 2026-09-29-2 ending)",
+			in: []string{"Если список не опубликуют, неопределённость затянется.",
+				"Текст выпуска на сайте. Спасибо, что слушали, и до вечера, Олег.",
+				"Пока, Марина, до вечера."},
+			want: []string{"Если список не опубликуют, неопределённость затянется.",
+				"Текст выпуска на сайте. Спасибо, что слушали, и до вечера, Олег.",
+				"Пока, Марина, до вечера."},
+		},
+		{
+			name: "thanks outside the last turns do not count",
+			in: []string{"Спасибо, что слушали, скажу я заранее.", "Это важная тема.", "Текст на сайте, так?",
+				"Да. Спасибо, что слушали, и до вечера.", "Спасибо, что слушали, и до вечера, Марина."},
+			want: []string{"Спасибо, что слушали, скажу я заранее.", "Это важная тема.", "Текст на сайте, так?",
+				"Да. Спасибо, что слушали, и до вечера.", "До вечера, Марина."},
+			n: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			segs := closing(tc.in...)
+			var st WriteStats
+			w.dedupeListenerThanks(segs, &st)
+			got := texts(segs)[1:]
+			if !slices.Equal(got, tc.want) || st.ThanksDeduped != tc.n {
+				t.Errorf("got %q (%d removed)\nwant %q (%d)", got, st.ThanksDeduped, tc.want, tc.n)
+			}
+			if texts(segs)[0] != "Спасибо, что слушали, это из первой темы." {
+				t.Error("a turn before the closing segment was changed")
+			}
+		})
 	}
 }

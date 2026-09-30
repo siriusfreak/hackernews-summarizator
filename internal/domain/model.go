@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
 
 type Story struct {
 	SourceName  string
@@ -23,6 +26,15 @@ type RelatedLink struct {
 	URL   string
 }
 
+// Digest kinds. A deep dive into one story is stored as a digest too, so the
+// podcast worker turns it into an episode with no second audio pipeline; the
+// kind keeps it out of what only the daily digests mean: the archive, the
+// schedule's "already ran" check, the prev/next links.
+const (
+	DigestDaily = "daily"
+	DigestStory = "story"
+)
+
 // Digest is one published review. The article text is stored rather than the
 // rendered page: the site renders it, and the Telegram post only links to it.
 type Digest struct {
@@ -39,7 +51,17 @@ type Digest struct {
 	// (0 if unknown). The podcast is posted as a reply to it, so the episode
 	// sits under the post that links the article.
 	AnnounceMessageID int64
+	// Kind is DigestDaily (also meant when empty) or DigestStory.
+	Kind string
+	// StorySource and StoryExternalID name the story a DigestStory is about;
+	// empty for a daily digest.
+	StorySource     string
+	StoryExternalID string
 }
+
+// IsStory reports whether d is a deep dive into one story rather than a
+// daily digest.
+func (d Digest) IsStory() bool { return d.Kind == DigestStory }
 
 // Podcast lifecycle. Rendering and posting are separate states so a failed
 // Telegram upload retries the upload alone instead of paying for the LLM
@@ -103,4 +125,70 @@ type Summary struct {
 	Score       int
 	NumComments int
 	GeneratedAt time.Time
+	// TelegramMsgID is the channel post of the feed item; 0 when unknown
+	// (posted before the id was recorded). The story's deep dive is announced
+	// as a reply to it, and its research button becomes a link to the result.
+	TelegramMsgID int64
+}
+
+// Research request lifecycle: queued -> running -> done; a failed attempt
+// goes back to queued, and failed is where it ends once the attempts are
+// used up.
+const (
+	ResearchQueued  = "queued"
+	ResearchRunning = "running"
+	ResearchDone    = "done"
+	ResearchFailed  = "failed"
+)
+
+// Where a research request came from (ResearchRequest.RequestedVia).
+const (
+	ResearchViaTelegram = "telegram"
+	ResearchViaSite     = "site"
+)
+
+// ResearchRequest is a request for a deep dive into one story. There is at
+// most one per story, however many people press the button.
+type ResearchRequest struct {
+	Source, ExternalID string
+	Status             string
+	RequestedVia       string // "telegram" | "site"
+	RequesterID        int64  // Telegram user id; 0 for the site
+	Attempts           int
+	LastError          string
+	DigestID           int64  // set when done
+	DigestSlug         string // joined from digests for the API; "" until done
+	RequestedAt        time.Time
+	UpdatedAt          time.Time
+}
+
+// ResearchOutcome says what a request for research did.
+type ResearchOutcome int
+
+const (
+	ResearchCreated      ResearchOutcome = iota // new request queued (or a failed one re-queued)
+	ResearchExisting                            // already queued/running/done, or failed < 1 h ago (Status says which): nothing new
+	ResearchLimited                             // global daily cap reached
+	ResearchUserLimited                         // this Telegram user's daily cap reached
+	ResearchUnknownStory                        // no such story in processed_stories
+	ResearchDisabled                            // feature off
+)
+
+// String names the outcome for logs.
+func (o ResearchOutcome) String() string {
+	switch o {
+	case ResearchCreated:
+		return "created"
+	case ResearchExisting:
+		return "existing"
+	case ResearchLimited:
+		return "limited"
+	case ResearchUserLimited:
+		return "user_limited"
+	case ResearchUnknownStory:
+		return "unknown_story"
+	case ResearchDisabled:
+		return "disabled"
+	}
+	return "ResearchOutcome(" + strconv.Itoa(int(o)) + ")"
 }

@@ -8,6 +8,9 @@ type Update struct {
 	EditedMessage     *Message `json:"edited_message,omitempty"`
 	ChannelPost       *Message `json:"channel_post,omitempty"`
 	EditedChannelPost *Message `json:"edited_channel_post,omitempty"`
+	// CallbackQuery is a press of an inline button (the research button under
+	// a feed post).
+	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
 }
 
 // firstMessage returns whichever message-shaped field is populated.
@@ -52,4 +55,17 @@ type Entity struct {
 	Offset int    `json:"offset"`
 	Length int    `json:"length"`
 	URL    string `json:"url,omitempty"` // only for "text_link"
+}
+
+// CallbackQuery is an inline-button press.
+// See https://core.telegram.org/bots/api#callbackquery
+type CallbackQuery struct {
+	ID   string `json:"id"`
+	From User   `json:"from"`
+	// Message is the post the button is attached to. For a post Telegram no
+	// longer returns in full it is an InaccessibleMessage — date 0, but chat
+	// and message_id still set, which is all the handler reads. nil for
+	// buttons on inline-mode messages.
+	Message *Message `json:"message,omitempty"`
+	Data    string   `json:"data,omitempty"`
 }

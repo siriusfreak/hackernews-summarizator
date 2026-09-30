@@ -202,7 +202,7 @@ func TestE2EWorker(t *testing.T) {
 
 	// The site: the digest advertises the episode, /podcasts serves it with
 	// Range support.
-	site := httptest.NewServer(web.NewServer(st, nil, "https://digest.example", dir, logger).Handler())
+	site := httptest.NewServer(web.NewServer(st, nil, nil, "https://digest.example", dir, logger).Handler())
 	defer site.Close()
 	var detail struct {
 		Podcast *struct {

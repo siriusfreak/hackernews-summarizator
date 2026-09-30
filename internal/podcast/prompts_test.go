@@ -24,12 +24,13 @@ func TestPromptsLoad(t *testing.T) {
 // the list Write passes, so a renamed placeholder fails here, not in production.
 func TestPromptPlaceholdersAreKnown(t *testing.T) {
 	provided := map[string][]string{
-		"header":  {"SHOW_NAME", "HOST_A", "HOST_B"},
-		"opening": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "SHOW_NAME", "ARTICLE_TITLE", "INTRO_TEXT", "TARGET_TURNS", "NAMES"},
+		"header": {"SHOW_NAME", "HOST_A", "HOST_B"},
+		"opening": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "SHOW_NAME", "ARTICLE_TITLE", "INTRO_TEXT", "TARGET_TURNS",
+			"OPENING_SETUP", "NAMES"},
 		"section": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "SECTION_TEXT", "PREVIOUS_TURNS", "SECTION_NUMBER",
 			"SECTION_COUNT", "SECTION_HEADING", "TARGET_TURNS", "TARGET_CHARS", "NAMES"},
 		"closing": {"HEADER", "RULES", "EPISODE_LABEL", "OUTLINE", "OUTRO_TEXT", "PREVIOUS_TURNS", "SIGNOFF_NOTE",
-			"FAREWELL", "TARGET_TURNS", "NAMES"},
+			"FAREWELL", "TARGET_TURNS", "NAMES", "HOST_B"},
 		"judge":    {"HOST_A", "HOST_B", "EPISODE_DATE", "SOURCE", "NUMBERED_SCRIPT"},
 		"fix":      {"HOST_A", "HOST_B", "SPEECH_RULES", "SOURCE", "NUMBERED_SCRIPT", "PROBLEMS", "NAMES"},
 		"glossary": {"ITEMS"},

@@ -328,6 +328,9 @@ img {
 .prose {
   margin-top: 24px;
   line-height: 1.7;
+  /* Голые ссылки из текста модели (раздел «Ссылки по теме») — одно длинное
+     «слово»: без переноса URL на 375 px выталкивал страницу вбок на 18 px. */
+  overflow-wrap: break-word;
 }
 
 .prose h2 {
@@ -423,6 +426,72 @@ img {
   display: block;
   width: 100%;
   min-width: 0;
+}
+
+/* Разбор и подкаст — блок в конце страницы материала. Та же рамка, что у
+   подкаста: оба — дополнение к тексту, а не его часть. Цвета только из
+   переменных темы, поэтому тёмная тема не требует отдельных правил. */
+.research {
+  margin-top: 40px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-subtle);
+}
+
+.research__title {
+  font-size: 1.05rem;
+  margin-bottom: 6px;
+}
+
+.research__text {
+  color: var(--text-muted);
+  font-size: 0.95rem;
+}
+
+.research__status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.research__spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: research-spin 0.9s linear infinite;
+}
+
+@keyframes research-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .research__spinner {
+    animation: none;
+    border-color: var(--accent);
+  }
+}
+
+.research__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.research__notice {
+  margin-top: 12px;
+  padding-left: 12px;
+  border-left: 3px solid var(--accent);
+  font-size: 0.92rem;
 }
 
 .story-tldr {
@@ -811,6 +880,16 @@ img {
 
   .podcast {
     padding: 10px 12px 12px;
+  }
+
+  .research {
+    margin-top: 32px;
+    padding: 14px 14px 16px;
+  }
+
+  /* Крупная цель для пальца: кнопка на всю ширину блока. */
+  .research__actions .button {
+    flex: 1 1 100%;
   }
 
   .prev-next__side--right {

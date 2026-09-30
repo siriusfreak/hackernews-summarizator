@@ -12,7 +12,7 @@ THE EPISODE
 
 YOUR PART: the opening of the episode, before the first topic.
 1. A greets the listeners, names the show «{{SHOW_NAME}}» and the episode, and introduces herself and B by name, in one or two short turns. No pomp.
-2. Then A sets up what today is about, using the INTRO above: what ties the topics together, and one sentence per topic, in order, so the listener knows what is coming. B reacts to the topics with short remarks, not questions: every question asked here would have to be answered here. NO figures and no details in the opening: every topic gets its own part later, and anything said here would be repeated there.
+2. {{OPENING_SETUP}}
 3. The last turn is B's: one short line that hands over to the first topic. It must not repeat the teaser.
 Length: {{TARGET_TURNS}} turns.
 

@@ -2,7 +2,7 @@ import { Link, useParams } from 'react-router-dom';
 import { fetchDigest } from '../api';
 import { DigestArticle } from '../components/DigestArticle';
 import { ErrorState, Loading } from '../components/States';
-import { digestPath, digestsPath } from '../lib/links';
+import { digestPath, digestsPath, storyPath } from '../lib/links';
 import { useAsync } from '../lib/useAsync';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { NotFoundPage } from './NotFoundPage';
@@ -30,6 +30,25 @@ export function DigestPage() {
 
   if (error) return <ErrorState error={error} onRetry={retry} />;
   if (!data) return null;
+
+  // Разбор одного материала живёт вне ленты выпусков: ведёт назад к своему
+  // материалу, а соседних выпусков у него нет.
+  if (data.kind === 'story') {
+    return (
+      <article className="article">
+        <p className="eyebrow">
+          {data.story ? (
+            <Link to={storyPath(data.story)}>← Материал</Link>
+          ) : (
+            'Разбор'
+          )}
+        </p>
+        <h1 className="article__title">{data.title}</h1>
+
+        <DigestArticle digest={data} />
+      </article>
+    );
+  }
 
   return (
     <article className="article">

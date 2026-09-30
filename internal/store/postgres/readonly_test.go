@@ -8,6 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"hackernews-summarizator/internal/domain"
+	"hackernews-summarizator/internal/store"
 )
 
 // TestOpenReadOnlyOnTheOldSchema builds the digests table as production has
@@ -52,7 +55,8 @@ func TestOpenReadOnlyOnTheOldSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if newest.Slug != "new" || newest.Title != "" || newest.URL != "" || newest.Article != "Текст два" {
+	if newest.Slug != "new" || newest.Title != "" || newest.URL != "" || newest.Article != "Текст два" ||
+		newest.Kind != domain.DigestDaily {
 		t.Errorf("newest %+v", newest)
 	}
 	old, err := st.DigestForPodcast(ctx, "old")
@@ -94,6 +98,30 @@ func TestOpenReadOnlyOnTheOldSchema(t *testing.T) {
 	}
 }
 
+// TestDigestForPodcastReadsTheStory: on a migrated database the dry run sees
+// a deep dive's kind and story, so it gets the story's framing.
+func TestDigestForPodcastReadsTheStory(t *testing.T) {
+	dsn := testDB(t)
+	ctx := context.Background()
+	rw := openTestStore(t, dsn)
+	saveDigest(t, rw, domain.Digest{Slug: "daily"})
+	story := saveDigest(t, rw, storyDigest("story-hn-42", "hn", "42"))
+
+	st, err := OpenReadOnly(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	d, err := st.DigestForPodcast(ctx, "story-hn-42")
+	if err != nil || d.ID != story || d.Kind != domain.DigestStory || d.StorySource != "hn" || d.StoryExternalID != "42" {
+		t.Errorf("story digest %+v err %v", d, err)
+	}
+	d, err = st.DigestForPodcast(ctx, "daily")
+	if err != nil || d.Kind != domain.DigestDaily || d.StorySource != "" || d.StoryExternalID != "" {
+		t.Errorf("daily digest %+v err %v", d, err)
+	}
+}
+
 func TestDigestForPodcastEmptyDatabase(t *testing.T) {
 	dsn := testDB(t)
 	ctx := context.Background()
@@ -105,6 +133,65 @@ func TestDigestForPodcastEmptyDatabase(t *testing.T) {
 	defer st.Close()
 	if _, err := st.DigestForPodcast(ctx, ""); err == nil || !strings.Contains(err.Error(), "no digest") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// TestStoryForDryRunOnTheOldSchema: `digestdry -story` reads a story from a
+// database the research migration has not reached (no tg_message_id), and
+// from a migrated one with the post id.
+func TestStoryForDryRunOnTheOldSchema(t *testing.T) {
+	dsn := testDB(t)
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, `
+		CREATE TABLE processed_stories (
+			source_name  TEXT NOT NULL,
+			external_id  TEXT NOT NULL,
+			title        TEXT,
+			article_url  TEXT,
+			discuss_url  TEXT,
+			summary      TEXT,
+			processed_at TIMESTAMPTZ DEFAULT NOW(),
+			score        INTEGER NOT NULL DEFAULT 0,
+			num_comments INTEGER NOT NULL DEFAULT 0,
+			tags         TEXT[] NOT NULL DEFAULT '{}',
+			PRIMARY KEY (source_name, external_id)
+		);
+		INSERT INTO processed_stories (source_name, external_id, title, article_url, discuss_url, summary, score, num_comments, tags)
+		VALUES ('hackernews', '42', 'Flock', 'https://a.example/flock', 'https://news.ycombinator.com/item?id=42',
+		        'Суть.', 300, 120, '{#Privacy}');
+	`); err != nil {
+		t.Fatalf("old schema: %v", err)
+	}
+
+	st, err := OpenReadOnly(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s, err := st.StoryForDryRun(ctx, "hackernews", "42")
+	if err != nil {
+		t.Fatalf("old schema: %v", err)
+	}
+	if s.Title != "Flock" || s.ArticleURL != "https://a.example/flock" || s.Text != "Суть." || s.Score != 300 ||
+		s.NumComments != 120 || len(s.Tags) != 1 || s.TelegramMsgID != 0 || s.GeneratedAt.IsZero() {
+		t.Errorf("story %+v", s)
+	}
+	if _, err := st.StoryForDryRun(ctx, "hackernews", "404"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("missing story: %v, want store.ErrNotFound", err)
+	}
+
+	// Migrated: the post id is read.
+	if _, err := conn.Exec(ctx, `ALTER TABLE processed_stories ADD COLUMN tg_message_id BIGINT;
+		UPDATE processed_stories SET tg_message_id = 555`); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = st.StoryForDryRun(ctx, "hackernews", "42"); err != nil || s.TelegramMsgID != 555 {
+		t.Errorf("migrated: %+v err %v", s, err)
 	}
 }
 

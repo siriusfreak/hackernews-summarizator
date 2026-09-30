@@ -27,6 +27,20 @@ const maxLastErrorRunes = 2000
 // PodcastQueue implements store.PodcastStore. Eligibility is decided in SQL
 // against the database clock, the same clock that stamped published_at and
 // next_attempt_at, so a skewed pod clock cannot make a job due early or late.
+//
+// A story's deep dive is queued like a daily digest, with one exception to
+// the announcement grace: when its story has no known channel post, no
+// announcement is coming (the deep dive lives on the site only), so its
+// episode need not wait the grace out for one.
+//
+// Daily digests go first, then the oldest. The worker makes one episode at a
+// time, and a deep dive's takes ~12.5 minutes (the E2E: script 10m52s, TTS
+// 1m15s, encode 23s) while the research can store one every ~3.5 minutes, up
+// to its daily cap. A few presses just before the 06:00/20:00 run would
+// otherwise queue the day's episode — a reply to that evening's announcement
+// — behind all of them. A daily episode still waits for the one job already
+// running. Deep dives cannot starve: there are two dailies a day, and one in
+// backoff or in its grace is not due.
 func (s *Store) PodcastQueue(ctx context.Context, since time.Time, announceGrace time.Duration, limit int) ([]store.PodcastJob, error) {
 	var lim any // NULL = LIMIT ALL
 	if limit > 0 {
@@ -47,10 +61,14 @@ func (s *Store) PodcastQueue(ctx context.Context, since time.Time, announceGrace
 		    AND (p.digest_id IS NULL
 		         OR (p.status = ANY($2) AND p.next_attempt_at <= NOW()))
 		    AND (d.announce_message_id IS NOT NULL
-		         OR d.published_at < NOW() - make_interval(secs => $3::double precision))
-		  ORDER BY d.published_at, d.id
+		         OR d.published_at < NOW() - make_interval(secs => $3::double precision)
+		         OR (d.kind = $5 AND NOT EXISTS (
+		                SELECT 1 FROM processed_stories s
+		                 WHERE s.source_name = d.story_source AND s.external_id = d.story_external_id
+		                   AND s.tg_message_id IS NOT NULL)))
+		  ORDER BY (d.kind = $5), d.published_at, d.id
 		  LIMIT $4`,
-		since, []string{domain.PodcastPending, domain.PodcastRendered}, grace, lim,
+		since, []string{domain.PodcastPending, domain.PodcastRendered}, grace, lim, domain.DigestStory,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("query podcast queue: %w", err)

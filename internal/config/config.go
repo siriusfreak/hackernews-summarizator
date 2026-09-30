@@ -62,6 +62,22 @@ type Config struct {
 	// writer's fallback keeps ReasoningEffort: GLM-5.3 on "none" writes its
 	// reasoning into the script (see pipeline.WriterLLM).
 	PodcastReasoningEffort string
+
+	// Research: a deep dive into one story, with its podcast, that anyone
+	// may request from the button under the story's channel post or on its
+	// page on the site. Each costs about as much as a daily digest and its
+	// episode, hence the caps.
+	ResearchEnabled bool
+	// ResearchDailyLimit caps the requests in any 24 hours, from anyone.
+	ResearchDailyLimit int
+	// ResearchUserDailyLimit caps one Telegram user's requests in any 24
+	// hours, so one person cannot use up the day's budget.
+	ResearchUserDailyLimit int
+	// ResearchSiteDailyLimit caps the requests made from the site in any 24
+	// hours, inside ResearchDailyLimit. The site's POST is anonymous, so
+	// without it anyone could spend the whole budget the channel's readers
+	// share.
+	ResearchSiteDailyLimit int
 }
 
 // ParseHHMM parses a "HH:MM" clock time.
@@ -250,8 +266,47 @@ func parse() (*Config, error) {
 	if err := parsePodcast(cfg); err != nil {
 		return nil, err
 	}
+	if err := parseResearch(cfg); err != nil {
+		return nil, err
+	}
 
 	return cfg, nil
+}
+
+func parseResearch(cfg *Config) error {
+	if v := strings.TrimSpace(os.Getenv("RESEARCH_ENABLED")); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid RESEARCH_ENABLED %q: want true or false", v)
+		}
+		cfg.ResearchEnabled = enabled
+	}
+	var err error
+	if cfg.ResearchDailyLimit, err = positiveInt("RESEARCH_DAILY_LIMIT", 10); err != nil {
+		return err
+	}
+	if cfg.ResearchUserDailyLimit, err = positiveInt("RESEARCH_USER_DAILY_LIMIT", 3); err != nil {
+		return err
+	}
+	if cfg.ResearchSiteDailyLimit, err = positiveInt("RESEARCH_SITE_DAILY_LIMIT", 4); err != nil {
+		return err
+	}
+	return nil
+}
+
+// positiveInt reads key as an integer >= 1, or def when it is unset or blank.
+// Zero is refused rather than read as "no limit": switching the feature off
+// is RESEARCH_ENABLED's job, and an unlimited cap would be one typo away.
+func positiveInt(key string, def int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("invalid %s %q: want a whole number of at least 1", key, v)
+	}
+	return n, nil
 }
 
 func parsePodcast(cfg *Config) error {

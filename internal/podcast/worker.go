@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"hackernews-summarizator/internal/audio"
 	"hackernews-summarizator/internal/domain"
@@ -184,7 +183,9 @@ func (w *Worker) Notify() {
 }
 
 // Run works the queue until ctx is done: at start, on every Notify and every
-// poll interval. One job runs at a time, oldest digest first.
+// poll interval. One job runs at a time: daily digests first, then the
+// oldest (see store.PodcastStore.PodcastQueue — deep-dive episodes take
+// ~12.5 minutes each and could otherwise hold the evening's episode back).
 func (w *Worker) Run(ctx context.Context) {
 	w.logger.Info("podcast: worker started", "dir", w.cfg.Dir, "lookback", w.cfg.Lookback,
 		"announce_grace", w.cfg.AnnounceGrace, "poll", w.cfg.PollInterval, "job_timeout", w.cfg.JobTimeout,
@@ -416,7 +417,8 @@ func (w *Worker) waitForTTS(ctx context.Context, d domain.Digest, p domain.Podca
 	return mayGoOn(w.save(ctx, p, ttsRetryWait, log))
 }
 
-// publish posts the rendered MP3 as a reply to the digest's announcement.
+// publish posts the rendered MP3 as a reply to the digest's announcement, or
+// only records it when the episode belongs on the site alone (siteOnly).
 func (w *Worker) publish(ctx context.Context, d domain.Digest, p domain.Podcast, log *slog.Logger) bool {
 	data, err := w.readEpisode(p.FileName)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -432,31 +434,37 @@ func (w *Worker) publish(ctx context.Context, d domain.Digest, p domain.Podcast,
 		return w.fail(ctx, p, "publish", err, log)
 	}
 
-	jobCtx, cancel := context.WithTimeout(ctx, w.cfg.JobTimeout)
-	defer cancel()
 	dur := time.Duration(p.DurationSec) * time.Second
-	msgID, err := w.pub.SendAudio(jobCtx, telegram.Audio{
-		FileName:    p.FileName,
-		Data:        data,
-		Title:       d.Title,
-		Performer:   w.cfg.Show.Name,
-		DurationSec: p.DurationSec,
-		Caption:     EpisodeCaption(d.Title, w.digestURL(d), w.cfg.Show, dur),
-		Thumbnail:   Cover(),
-		ReplyTo:     d.AnnounceMessageID,
-	})
-	if err != nil {
-		if ctx.Err() != nil {
-			return w.release(ctx, p, log)
+	var msgID int64 // stays 0 for an episode that is on the site alone
+	if siteOnly(d) {
+		log.Info("podcast: deep dive without a channel post; the episode stays on the site", "file", p.FileName)
+	} else {
+		jobCtx, cancel := context.WithTimeout(ctx, w.cfg.JobTimeout)
+		msgID, err = w.pub.SendAudio(jobCtx, telegram.Audio{
+			FileName:    p.FileName,
+			Data:        data,
+			Title:       d.Title,
+			Performer:   w.cfg.Show.Name,
+			DurationSec: p.DurationSec,
+			Caption:     FramingFor(d.Kind).Caption(d.Title, w.digestURL(d), w.cfg.Show, dur),
+			Thumbnail:   Cover(),
+			ReplyTo:     d.AnnounceMessageID,
+		})
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return w.release(ctx, p, log)
+			}
+			return w.fail(ctx, p, "publish", err, log)
 		}
-		return w.fail(ctx, p, "publish", err, log)
 	}
 
 	p.Status = domain.PodcastPublished
 	p.TelegramMsgID = msgID
 	p.LastError = ""
-	// The episode is in the channel now: losing this write would post it
-	// again, so it gets a few tries and survives shutdown.
+	// The episode is out now (in the channel, or on the site alone): losing
+	// this write would post it again, so it gets a few tries and survives
+	// shutdown.
 	for try := 1; ; try++ {
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 		err = w.store.SavePodcast(saveCtx, p, 0)
@@ -479,8 +487,19 @@ func (w *Worker) publish(ctx context.Context, d domain.Digest, p domain.Podcast,
 		return false
 	}
 	log.Info("podcast: published", "message_id", msgID, "reply_to", d.AnnounceMessageID, "file", p.FileName,
-		"duration", dur, "size", len(data))
+		"duration", dur, "size", len(data), "kind", d.Kind, "site_only", siteOnly(d))
 	return true
+}
+
+// siteOnly reports whether d's episode stays off the channel. A deep dive
+// with no announcement is about a story that has no channel post (requested
+// on the site, or posted before the posts' ids were recorded) or whose
+// announcement failed; a standalone episode about one story would appear in
+// the channel with nothing above it to say which. A daily digest without an
+// announcement still gets its standalone episode: the channel is where the
+// daily review lives.
+func siteOnly(d domain.Digest) bool {
+	return d.IsStory() && d.AnnounceMessageID == 0
 }
 
 // fail records a failed attempt with its backoff, or gives up after the
@@ -579,20 +598,16 @@ func FileName(d domain.Digest) string {
 	return "hn-digest-" + string(b) + ".mp3"
 }
 
-// EpisodeCaption is the Telegram caption (HTML) of an episode:
+// EpisodeCaption is the Telegram caption (HTML) of a daily episode:
 //
 //	<b>Подкаст: {title}</b>
 //	{host A} и {host B} обсуждают выпуск, {N} мин.
 //
 //	<a href="{url}">Текст выпуска →</a>
+//
+// A deep dive's caption is FramingFor(d.Kind).Caption.
 func EpisodeCaption(title, url string, show Show, duration time.Duration) string {
-	if utf8.RuneCountInString(title) > maxCaptionTitleRunes {
-		title = string([]rune(title)[:maxCaptionTitleRunes]) + "…"
-	}
-	minutes := max(1, int(math.Round(duration.Minutes())))
-	return fmt.Sprintf("<b>Подкаст: %s</b>\n%s и %s обсуждают выпуск, %d мин.\n\n<a href=\"%s\">Текст выпуска →</a>",
-		htmlEscaper.Replace(title), htmlEscaper.Replace(show.Hosts[0].Name), htmlEscaper.Replace(show.Hosts[1].Name),
-		minutes, htmlEscaper.Replace(url))
+	return DailyFraming.Caption(title, url, show, duration)
 }
 
 // htmlEscaper covers what Telegram's HTML parse mode needs, plus the quote

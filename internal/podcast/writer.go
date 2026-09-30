@@ -47,9 +47,18 @@ func WithLocation(loc *time.Location) WriterOption {
 	}
 }
 
-// WithFraming replaces the daily-review wording (label, sign-off).
+// WithFraming replaces the daily-review wording (label, sign-off). A deep
+// dive (Digest.Kind DigestStory) always takes StoryFraming.
 func WithFraming(f Framing) WriterOption {
 	return func(w *Writer) { w.framing = f }
+}
+
+// framingFor is the wording of d's episode, chosen by its kind.
+func (w *Writer) framingFor(d domain.Digest) Framing {
+	if d.IsStory() {
+		return StoryFraming
+	}
+	return w.framing
 }
 
 // defaultEpisodeZone is where the digest schedule lives; see config DIGEST_TZ.
@@ -112,6 +121,7 @@ type WriteStats struct {
 	QuestionsMarked int
 	GoodbyesLonger  int // bare «Пока, Олег.» extended with the farewell before the gates
 	FarewellsFixed  int // invented next-episode times in the sign-off replaced
+	ThanksDeduped   int // a second «спасибо, что слушали» removed from the sign-off
 	GenderFixed     int // turns where a host spoke of herself or himself in the wrong gender
 	ResidualHard    int // turns still failing a hard gate at the end (kept, logged)
 	Turns           int
@@ -129,7 +139,7 @@ func (w *Writer) Write(ctx context.Context, d domain.Digest) (Script, error) {
 // EpisodeLabel is the spoken name of the episode for d («вечерний выпуск,
 // двадцать девятое сентября»), the same one the script's greeting uses.
 func (w *Writer) EpisodeLabel(d domain.Digest) string {
-	return w.framing.EpisodeLabel(episodeInstant(d), w.loc)
+	return w.framingFor(d).EpisodeLabel(episodeInstant(d), w.loc)
 }
 
 // episodeInstant is when the episode "happens": the digest's publication, else
@@ -177,11 +187,16 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 		parts.Sections = []articleSection{{Heading: strings.TrimSpace(d.Title), Body: parts.Intro}}
 	}
 
+	fr := w.framingFor(d)
 	at := episodeInstant(d)
-	label := w.framing.EpisodeLabel(at, w.loc)
-	farewell := w.framing.Farewell(at, w.loc)
+	label := fr.EpisodeLabel(at, w.loc)
+	farewell := fr.Farewell(at, w.loc)
 	episodeDate := at.In(w.loc).Format("2 January 2006")
-	outline := w.outline(parts.Sections)
+	outline := outlineOf(parts.Sections, fr)
+	setup := fr.OpeningSetup
+	if setup == "" {
+		setup = DailyFraming.OpeningSetup
+	}
 	header, err := fillPrompt(scriptPrompts.header, map[string]string{
 		"SHOW_NAME": w.show.Name, "HOST_A": names[0], "HOST_B": names[1],
 	})
@@ -197,14 +212,14 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 	}
 	tg := scriptPrompts.targets
 
-	w.logger.Info("podcast: writing script", "slug", d.Slug, "sections", len(parts.Sections),
+	w.logger.Info("podcast: writing script", "slug", d.Slug, "kind", d.Kind, "sections", len(parts.Sections),
 		"episode", label, "has_outro", parts.Outro != "", "language", w.language)
 
 	segs := make([]Segment, 0, len(parts.Sections)+2)
 
 	opening, err := fillPrompt(scriptPrompts.opening, common(map[string]string{
 		"SHOW_NAME": w.show.Name, "ARTICLE_TITLE": title, "INTRO_TEXT": parts.Intro, "TARGET_TURNS": tg.Opening,
-		"NAMES": ep.note(title + "\n" + parts.Intro + "\n" + outline),
+		"OPENING_SETUP": setup, "NAMES": ep.note(title + "\n" + parts.Intro + "\n" + outline),
 	}))
 	if err != nil {
 		return Script{}, st, fmt.Errorf("podcast script: opening prompt: %w", err)
@@ -239,13 +254,14 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 
 	outro := parts.Outro
 	if outro == "" {
-		outro = w.framing.MissingOutro
+		outro = fr.MissingOutro
 	}
 	closing, err := fillPrompt(scriptPrompts.closing, common(map[string]string{
 		"OUTRO_TEXT":     outro,
 		"PREVIOUS_TURNS": renderTurnsAB(tailTurns(segs, previousTurnsN)),
-		"SIGNOFF_NOTE":   w.framing.SignoffNote,
+		"SIGNOFF_NOTE":   fr.SignoffNote,
 		"FAREWELL":       farewell,
+		"HOST_B":         names[1],
 		"TARGET_TURNS":   tg.Closing,
 		"NAMES":          ep.note(outro),
 	}))
@@ -271,6 +287,7 @@ func (w *Writer) WriteWithStats(ctx context.Context, d domain.Digest) (Script, W
 			st.GoodbyesLonger++
 		}
 	})
+	w.dedupeListenerThanks(segs, &st)
 
 	flags := w.judgeScript(ctx, article, segs, episodeDate, &st)
 	if err := ctx.Err(); err != nil {
@@ -362,12 +379,12 @@ func segmentCeilings(secs []articleSection) []int {
 // renderer's pauses), for the length estimate in the log.
 const scriptRunesPerMinute = 754.0
 
-func (w *Writer) outline(secs []articleSection) string {
+func outlineOf(secs []articleSection, fr Framing) string {
 	var b strings.Builder
 	for i, s := range secs {
 		fmt.Fprintf(&b, "%d. %s\n", i+1, s.Heading)
 	}
-	b.WriteString(w.framing.OutlineNote)
+	b.WriteString(fr.OutlineNote)
 	return b.String()
 }
 
@@ -599,6 +616,29 @@ func forEachTurn(segs []Segment, fn func(*Turn)) {
 	}
 }
 
+// dedupeListenerThanks removes «спасибо, что слушали» from every sign-off
+// turn after the first one that says it. The closing prompt asks for the
+// thanks once, but its example goodbye used to carry them, and both hosts
+// copied it: 3 of the 4 scripts written since ended with the same line twice
+// in a row («Спасибо, что слушали, и до следующего выпуска.» / «Спасибо, что
+// слушали, и до следующего выпуска, Марина.»). Rejecting the closing would
+// rewrite the sourced "what to watch" exchange for one clause, and a
+// regeneration repeats it often; cutting the clause is free.
+func (w *Writer) dedupeListenerThanks(segs []Segment, st *WriteStats) {
+	thanked := false
+	forEachSignoffTurn(segs, func(t *Turn) {
+		if !thanked {
+			thanked = listenerThanksRe.MatchString(t.Text)
+			return
+		}
+		if out, ok := dropListenerThanks(t.Text); ok {
+			w.logger.Info("podcast: repeated thanks removed from the sign-off", "old", t.Text, "new", out)
+			t.Text = out
+			st.ThanksDeduped++
+		}
+	})
+}
+
 // forEachSignoffTurn visits the last signoffTurns turns of the episode.
 func forEachSignoffTurn(segs []Segment, fn func(*Turn)) {
 	if len(segs) == 0 {
@@ -646,6 +686,8 @@ func (w *Writer) cleanup(segs []Segment, names [2]string, ep episodeNames, farew
 			w.logger.Info("podcast: sign-off farewell replaced", "old", old, "new", t.Text)
 		}
 	})
+	// Again after the fix pass: a rewritten goodbye can bring the thanks back.
+	w.dedupeListenerThanks(segs, st)
 	line := 0
 	forEachTurn(segs, func(t *Turn) {
 		line++

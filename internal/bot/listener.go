@@ -1,5 +1,6 @@
 // Package bot implements a Telegram long-polling listener that summarizes
-// arbitrary URLs posted in the configured chat/channel.
+// arbitrary URLs posted in the configured chat/channel, and answers presses of
+// the research button under feed posts (see research.go).
 //
 // Design choices:
 //   - Long polling (not webhooks) so we don't need to expose an inbound port.
@@ -9,6 +10,10 @@
 //     drain quota by adding the bot.
 //   - On restart we ignore messages older than (start_time - 30s) to avoid
 //     re-summarizing the backlog of updates the bot accumulated while down.
+//     Button presses from that backlog are still handled: a press carries no
+//     time of its own, and recording it is cheap and idempotent.
+//   - The polling loop never does slow work: URLs and button presses go to
+//     their own workers through bounded queues.
 package bot
 
 import (
@@ -16,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -40,8 +46,10 @@ const (
 	staleGrace        = 30 * time.Second
 )
 
-// allowedUpdateTypes scopes getUpdates to only what we need.
-var allowedUpdateTypes = []string{"message", "channel_post", "edited_message", "edited_channel_post"}
+// allowedUpdateTypes scopes getUpdates to only what we need. callback_query
+// is requested even with research off: a press of a button posted while it
+// was on still deserves an answer instead of a spinner that times out.
+var allowedUpdateTypes = []string{"message", "channel_post", "edited_message", "edited_channel_post", "callback_query"}
 
 type Service struct {
 	allowedChat int64
@@ -52,7 +60,12 @@ type Service struct {
 	logger      *slog.Logger
 	started     time.Time
 	jobs        chan urlJob
+	research    ResearchConfig
+	callbacks   chan *CallbackQuery
 }
+
+// Option adjusts a Service built by New.
+type Option func(*Service)
 
 type urlJob struct {
 	msgID      int64
@@ -62,12 +75,12 @@ type urlJob struct {
 
 // New constructs the listener. Returns an error if TELEGRAM_CHAT_ID isn't a
 // numeric ID (we need numeric to match against incoming Chat.ID).
-func New(tg *telegram.Client, f fetcher.ContentFetcher, s summarizer.Summarizer, logger *slog.Logger) (*Service, error) {
+func New(tg *telegram.Client, f fetcher.ContentFetcher, s summarizer.Summarizer, logger *slog.Logger, opts ...Option) (*Service, error) {
 	id, err := strconv.ParseInt(tg.ChatID(), 10, 64)
 	if err != nil {
 		return nil, fmt.Errorf("bot listener requires numeric TELEGRAM_CHAT_ID, got %q: %w", tg.ChatID(), err)
 	}
-	return &Service{
+	svc := &Service{
 		allowedChat: id,
 		fetcher:     f,
 		summarizer:  s,
@@ -76,13 +89,22 @@ func New(tg *telegram.Client, f fetcher.ContentFetcher, s summarizer.Summarizer,
 		logger:      logger,
 		jobs:        make(chan urlJob, jobQueueCapacity),
 		started:     time.Now(),
-	}, nil
+		callbacks:   make(chan *CallbackQuery, callbackQueueCapacity),
+	}
+	for _, opt := range opts {
+		opt(svc)
+	}
+	return svc, nil
 }
 
-// Run starts polling and a single worker goroutine. Blocks until ctx is done.
+// Run starts polling, the URL worker and the button-press workers. Blocks
+// until ctx is done.
 func (s *Service) Run(ctx context.Context) error {
-	s.logger.Info("starting telegram bot listener", "chat", s.allowedChat)
+	s.logger.Info("starting telegram bot listener", "chat", s.allowedChat, "research", s.research.Service != nil)
 	go s.worker(ctx)
+	for range callbackWorkers {
+		go s.callbackWorker(ctx)
+	}
 	return s.poll(ctx)
 }
 
@@ -124,15 +146,17 @@ func (s *Service) getUpdates(ctx context.Context, offset int64, timeoutSec int) 
 		"allowed_updates": allowedUpdateTypes,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		fmt.Sprintf("https://api.telegram.org/bot%s/getUpdates", s.telegram.Token()),
+		fmt.Sprintf("%s/bot%s/getUpdates", s.telegram.APIBase(), s.telegram.Token()),
 		strings.NewReader(string(body)))
 	if err != nil {
-		return nil, err
+		return nil, redactURL(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.http.Do(req)
 	if err != nil {
-		return nil, err
+		// Logged by poll every 5 s while Telegram is unreachable: without the
+		// redaction each line would carry the bot token.
+		return nil, redactURL(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
@@ -149,6 +173,10 @@ func (s *Service) getUpdates(ctx context.Context, offset int64, timeoutSec int) 
 // --- update handling ---
 
 func (s *Service) handleUpdate(_ context.Context, u Update) {
+	if u.CallbackQuery != nil {
+		s.dispatchCallback(u.CallbackQuery)
+		return
+	}
 	msg := u.firstMessage()
 	if msg == nil {
 		return
@@ -316,6 +344,16 @@ func titleFromURL(u string) string {
 func ondemandID(u string) string {
 	h := sha256.Sum256([]byte(u))
 	return "ondemand-" + hex.EncodeToString(h[:8])
+}
+
+// redactURL strips the request URL — and the bot token in it — from a
+// transport error: *url.Error prints the full URL before the cause.
+func redactURL(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return fmt.Errorf("%s: %w", uerr.Op, uerr.Err)
+	}
+	return err
 }
 
 func truncate(s string, n int) string {

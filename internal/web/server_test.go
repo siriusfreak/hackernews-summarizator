@@ -19,9 +19,11 @@ import (
 	"hackernews-summarizator/internal/domain"
 )
 
-// fakeStore serves one digest and whatever podcast state a test sets.
+// fakeStore serves one digest, the stories a test adds, and whatever podcast
+// state a test sets.
 type fakeStore struct {
 	digest       domain.Digest
+	stories      map[string]domain.Summary // by "source:id"
 	podcast      domain.Podcast
 	podcastOK    bool
 	podcastErr   error
@@ -43,7 +45,10 @@ func (f *fakeStore) ListStories(context.Context, domain.StoryFilter) ([]domain.S
 	return nil, 0, nil
 }
 
-func (f *fakeStore) StoryByID(context.Context, string, string) (domain.Summary, error) {
+func (f *fakeStore) StoryByID(_ context.Context, source, id string) (domain.Summary, error) {
+	if m, ok := f.stories[source+":"+id]; ok {
+		return m, nil
+	}
 	return domain.Summary{}, errors.New("not found")
 }
 
@@ -85,7 +90,7 @@ func newTestServer(st Store, podcastDir string) http.Handler {
 	assets := fstest.MapFS{
 		"index.html": {Data: []byte(`<html><head><title>x</title></head><body><div id="root"></div></body></html>`)},
 	}
-	return NewServer(st, assets, "https://digest.example", podcastDir, quietLogger()).Handler()
+	return NewServer(st, nil, assets, "https://digest.example", podcastDir, quietLogger()).Handler()
 }
 
 func get(h http.Handler, target string, hdr map[string]string) *httptest.ResponseRecorder {

@@ -159,14 +159,43 @@ func isRussianLetter(r rune) bool {
 }
 
 // parseGlossaryReply reads "<item>|<spoken>" lines. Only requested items are
-// kept, each once; the rest of the reply is ignored.
+// kept, each once; the rest of the reply is ignored. dropped says why an item
+// was not kept: "<reason>: <spoken>", or "not answered".
 func parseGlossaryReply(raw string, items []string) (kept []brandEntry, dropped map[string]string) {
+	kept, refused := parseGlossaryAnswers(raw, items)
+	dropped = map[string]string{}
+	for _, it := range items {
+		if r, ok := refused[it]; ok {
+			dropped[it] = r.String()
+		}
+	}
+	return kept, dropped
+}
+
+// glossaryRefusal is an item the glossary could not keep: the reason and
+// the refused spoken form ("" when the item was not answered).
+type glossaryRefusal struct {
+	reason, spoken string
+}
+
+func (r glossaryRefusal) String() string {
+	if r.spoken == "" && r.reason == glossaryNotAnswered {
+		return r.reason
+	}
+	return r.reason + ": " + r.spoken
+}
+
+const glossaryNotAnswered = "not answered"
+
+// parseGlossaryAnswers is parseGlossaryReply with every requested item that
+// was not kept in refused.
+func parseGlossaryAnswers(raw string, items []string) (kept []brandEntry, refused map[string]glossaryRefusal) {
 	want := map[string]string{} // lower-cased item → item as requested
 	for _, it := range items {
 		want[strings.ToLower(it)] = it
 	}
 	done := map[string]bool{}
-	dropped = map[string]string{}
+	refused = map[string]glossaryRefusal{}
 	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n") {
 		m := glossaryLineRe.FindStringSubmatch(line)
 		if m == nil {
@@ -179,17 +208,118 @@ func parseGlossaryReply(raw string, items []string) (kept []brandEntry, dropped 
 		done[item] = true
 		spoken := strings.Join(strings.Fields(strings.Trim(m[2], " «»\"'`")), " ")
 		if reason := glossaryReject(item, spoken); reason != "" {
-			dropped[item] = reason + ": " + spoken
+			refused[item] = glossaryRefusal{reason, spoken}
 			continue
 		}
 		kept = append(kept, brandEntry{item, spoken})
 	}
 	for _, it := range items {
 		if !done[it] {
-			dropped[it] = "not answered"
+			refused[it] = glossaryRefusal{reason: glossaryNotAnswered}
 		}
 	}
-	return kept, dropped
+	return kept, refused
+}
+
+// glossaryRetryItems are the refused items worth asking about once more:
+// not the ones answered "-" (translated, on purpose), and not a case variant
+// of a kept or already listed item. "Flock Safety" and "FLOCK SAFETY" are one
+// key of the reply's lookup, so one of them always comes back "not
+// answered", and asking again would only collide again.
+func glossaryRetryItems(items []string, kept []brandEntry, refused map[string]glossaryRefusal) []string {
+	seen := map[string]bool{}
+	for _, e := range kept {
+		seen[strings.ToLower(e.from)] = true
+	}
+	var out []string
+	for _, it := range items {
+		r, ok := refused[it]
+		if !ok || r.reason == "translated" || seen[strings.ToLower(it)] {
+			continue
+		}
+		seen[strings.ToLower(it)] = true
+		out = append(out, it)
+	}
+	return out
+}
+
+// glossaryRefusalHint is the retry prompt's line for one refused item: what
+// was refused and what to write instead.
+func glossaryRefusalHint(item string, r glossaryRefusal) string {
+	if r.reason == glossaryNotAnswered {
+		return fmt.Sprintf("- %s: you gave no answer for it.", item)
+	}
+	var advice string
+	switch {
+	case strings.HasPrefix(r.reason, "capital syllable"):
+		advice = "an acronym said as a word is written as a word with one capital (DAWO → Даво, GIS → Гис); " +
+			"spelled out, it uses the English letter names as separate words (GIS → Джи Ай Эс)"
+	case r.reason == "single letters":
+		advice = "never bare Cyrillic letters: spell the letters with the English letter names (IBM → Ай Би Эм), or say the name as a word"
+	case r.reason == "hyphenated letters":
+		advice = "letter names are separate capitalised words, without hyphens (Ай Би Эм)"
+	case strings.HasPrefix(r.reason, "Latin left"), r.reason == "no Cyrillic":
+		advice = "write the whole name in Cyrillic"
+	case r.reason == "non-Russian letters":
+		advice = "use Russian letters only"
+	case strings.HasPrefix(r.reason, "new digits"), strings.HasPrefix(r.reason, "digits lost"):
+		advice = "keep every digit exactly as it is, as digits"
+	default:
+		advice = "give only the spoken name, with no comment or punctuation"
+	}
+	return fmt.Sprintf("- %s: your answer «%s» was refused (%s): %s.", item, r.spoken, r.reason, advice)
+}
+
+// englishLetterNames are the letter names Russian engineers spell an acronym
+// with (glossary.txt: IBM → Ай Би Эм).
+var englishLetterNames = map[rune]string{
+	'A': "Эй", 'B': "Би", 'C': "Си", 'D': "Ди", 'E': "И", 'F': "Эф", 'G': "Джи", 'H': "Эйч", 'I': "Ай",
+	'J': "Джей", 'K': "Кей", 'L': "Эл", 'M': "Эм", 'N': "Эн", 'O': "О", 'P': "Пи", 'Q': "Кью", 'R': "Ар",
+	'S': "Эс", 'T': "Ти", 'U': "Ю", 'V': "Ви", 'W': "Дабл Ю", 'X': "Икс", 'Y': "Уай", 'Z': "Зед",
+}
+
+var latinCapsRunRe = regexp.MustCompile(`[A-Z]{2,}`)
+
+// spellCapitalSyllable repairs a spoken form refused as a "capital syllable"
+// without the model: the all-caps Cyrillic token becomes the English letter
+// names of the item's one Latin capital run of the same length (ArcGIS,
+// «Арк ГИС» → «Арк Джи Ай Эс»). ok is false when there is no such single run
+// or the result is refused too.
+func spellCapitalSyllable(item string, r glossaryRefusal) (string, bool) {
+	tok, ok := strings.CutPrefix(r.reason, "capital syllable ")
+	if !ok || tok == "" {
+		return "", false
+	}
+	var runs []string
+	for _, run := range latinCapsRunRe.FindAllString(item, -1) {
+		if utf8.RuneCountInString(run) == utf8.RuneCountInString(tok) {
+			runs = append(runs, run)
+		}
+	}
+	if len(runs) != 1 {
+		return "", false
+	}
+	names := make([]string, 0, len(runs[0]))
+	for _, c := range runs[0] {
+		names = append(names, englishLetterNames[c])
+	}
+	words := strings.Fields(r.spoken)
+	replaced := false
+	for i, w := range words {
+		if strings.TrimFunc(w, func(c rune) bool { return !unicode.IsLetter(c) }) == tok {
+			words[i] = strings.Replace(w, tok, strings.Join(names, " "), 1)
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		return "", false
+	}
+	spoken := strings.Join(words, " ")
+	if glossaryReject(item, spoken) != "" {
+		return "", false
+	}
+	return spoken, true
 }
 
 // episodeNames is how names are spelled in one episode: the dictionary plus
@@ -229,10 +359,19 @@ func newEpisodeNames(glossary []brandEntry) episodeNames {
 	return ep
 }
 
-// glossary makes the one glossary call for the article and title (already
+// glossary makes the glossary call for the article and title (already
 // through the dictionary). A failed call or an unusable answer leaves the
 // episode with the dictionary alone: the writer then transcribes as before,
 // which is worse but not broken.
+//
+// Refused items get one more call, told why (glossaryRefusalHint), and an
+// item still refused as a "capital syllable" is spelled out without the
+// model (spellCapitalSyllable). A refused item stays Latin, and then every
+// segment and every fix call transcribes it on its own: in the 49884363 E2E,
+// ArcGIS («Арк ГИС», refused) was spoken four ways in one episode — «Арк Джи
+// Ай Эс», «Арч Джи Ай Эс», «Арк Джи Ай Ай Эс», and twice «Эсри Ар Си Джи Ай
+// Эс» with the vendor merged in — although it was the name the article used
+// most after Flock.
 func (w *Writer) glossary(ctx context.Context, slug, title, article string, st *WriteStats) episodeNames {
 	items := glossaryCandidates(title, article)
 	st.GlossaryItems = len(items)
@@ -250,16 +389,69 @@ func (w *Writer) glossary(ctx context.Context, slug, title, article string, st *
 		w.logger.Warn("podcast: glossary call failed, names are left to the writer", "slug", slug, "items", len(items), "err", err)
 		return newEpisodeNames(nil)
 	}
-	kept, dropped := parseGlossaryReply(raw, items)
-	st.GlossaryKept = len(kept)
+	kept, refused := parseGlossaryAnswers(raw, items)
 	for _, it := range items {
-		if reason, ok := dropped[it]; ok && !strings.HasPrefix(reason, "translated") {
-			w.logger.Info("podcast: glossary entry dropped", "item", it, "reason", reason)
+		if r, ok := refused[it]; ok && r.reason != "translated" {
+			w.logger.Info("podcast: glossary entry dropped", "item", it, "reason", r.String())
 		}
 	}
+	if retry := glossaryRetryItems(items, kept, refused); len(retry) > 0 {
+		kept = append(kept, w.glossaryRetry(ctx, slug, retry, refused, st)...)
+	}
+	st.GlossaryKept = len(kept)
 	w.logger.Info("podcast: glossary", "slug", slug, "items", len(items), "kept", len(kept),
 		"entries", glossaryForLog(kept))
 	return newEpisodeNames(kept)
+}
+
+// glossaryRetry asks once more for the refused items, saying why each was
+// refused, and spells out what is still a capital syllable. refused is
+// updated with the retry's refusals.
+func (w *Writer) glossaryRetry(ctx context.Context, slug string, retry []string, refused map[string]glossaryRefusal, st *WriteStats) []brandEntry {
+	prompt, err := fillPrompt(scriptPrompts.glossary, map[string]string{"ITEMS": strings.Join(retry, "\n")})
+	if err != nil {
+		w.logger.Error("podcast: glossary prompt", "err", err)
+		return nil
+	}
+	hints := make([]string, len(retry))
+	for i, it := range retry {
+		hints[i] = glossaryRefusalHint(it, refused[it])
+	}
+	prompt = strings.TrimRight(prompt, "\n") + "\n\nYour previous answers for these items were refused:\n" +
+		strings.Join(hints, "\n") + "\nAnswer again for these items only, in the same format."
+	st.WriterCalls++
+	var kept []brandEntry
+	raw, _, err := completeText(ctx, w.llm, prompt)
+	if err != nil {
+		w.logger.Warn("podcast: glossary retry failed", "slug", slug, "items", len(retry), "err", err)
+	} else {
+		var again map[string]glossaryRefusal
+		kept, again = parseGlossaryAnswers(raw, retry)
+		for _, e := range kept {
+			w.logger.Info("podcast: glossary entry kept on retry", "item", e.from, "spoken", e.to)
+		}
+		for it, r := range again {
+			if r.reason != glossaryNotAnswered {
+				refused[it] = r // the newer refusal is the one to repair
+			}
+		}
+	}
+	got := map[string]bool{}
+	for _, e := range kept {
+		got[e.from] = true
+	}
+	for _, it := range retry {
+		if got[it] {
+			continue
+		}
+		if spoken, ok := spellCapitalSyllable(it, refused[it]); ok {
+			w.logger.Info("podcast: glossary entry spelled out", "item", it, "refused", refused[it].spoken, "spoken", spoken)
+			kept = append(kept, brandEntry{it, spoken})
+			continue
+		}
+		w.logger.Info("podcast: glossary entry still dropped", "item", it, "reason", refused[it].String())
+	}
+	return kept
 }
 
 func glossaryForLog(es []brandEntry) string {

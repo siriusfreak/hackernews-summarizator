@@ -241,6 +241,42 @@ func replaceCadence(sent, farewell string) (string, int) {
 	return b.String(), n
 }
 
+var (
+	// listenerThanksRe is the thanks to the listeners, as the sign-off says
+	// it: «спасибо, что слушали», «…слушали нас», «…слушали нас сегодня».
+	listenerThanksRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(спасибо,?\s+что\s+слушали(?:\s+нас)?(?:\s+сегодня)?)(?:[^\p{L}]|$)`)
+	// thanksJoinRe is what joins the thanks to the rest of its sentence.
+	thanksJoinRe = regexp.MustCompile(`^\s*[,—–-]?\s*(?:и\s+)?`)
+)
+
+// dropListenerThanks removes the thanks to the listeners from a goodbye turn
+// and what joins it to the rest («, и »), capitalising what then starts the
+// sentence: «Спасибо, что слушали, и до следующего выпуска, Марина.» →
+// «До следующего выпуска, Марина.». ok is false when there is no thanks, or
+// when what is left would be too short for the synthesizer (the turn is
+// then kept as it is).
+func dropListenerThanks(text string) (string, bool) {
+	m := listenerThanksRe.FindStringSubmatchIndex(text)
+	if m == nil {
+		return text, false
+	}
+	start, end := m[2], m[3]
+	before := text[:start]
+	after := thanksJoinRe.ReplaceAllString(text[end:], "")
+	lead := strings.TrimRight(before, " ")
+	if lead == "" || strings.ContainsAny(lead[len(lead)-1:], ".!?…") {
+		after = upperFirstRune(after)
+	} else if strings.HasSuffix(lead, ",") && strings.HasPrefix(strings.TrimLeft(after, " "), ".") {
+		before = strings.TrimSuffix(lead, ",") // «…на сайте, спасибо, что слушали.» → «…на сайте.»
+	}
+	out := strings.Join(strings.Fields(before+after), " ")
+	out = strings.NewReplacer(" .", ".", " ,", ",", ",.", ".", ", .", ".").Replace(out)
+	if out == "" || slices.Contains(hardViolations(out), gateTooShort) {
+		return text, false
+	}
+	return out, true
+}
+
 // extendBareGoodbye turns a goodbye too short for the synthesizer into a
 // full one with the episode's farewell, so it never reaches the fixer:
 // «Пока, Олег.» → «Пока, Олег, до вечера.». Longer goodbyes («До встречи,

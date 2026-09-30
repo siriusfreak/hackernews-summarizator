@@ -18,6 +18,7 @@ var configKeys = []string{
 	"PODCAST_ENABLED", "TTS_BASE_URL", "TTS_LANGUAGE", "WHISPER_BASE_URL", "WHISPER_MODEL",
 	"PODCAST_DIR", "PODCAST_VOICES", "PODCAST_HOSTS", "PODCAST_SHOW_NAME", "PODCAST_LOOKBACK",
 	"PODCAST_REASONING_EFFORT",
+	"RESEARCH_ENABLED", "RESEARCH_DAILY_LIMIT", "RESEARCH_USER_DAILY_LIMIT", "RESEARCH_SITE_DAILY_LIMIT",
 }
 
 // setEnv clears every config variable, then sets env. t.Setenv records the
@@ -271,6 +272,82 @@ func TestLoadExistingDefaults(t *testing.T) {
 	expect(t, c.SiteBaseURL, "https://digest.siriusfrk.ru")
 	expect(t, c.WebListenAddr, ":8080")
 	expect(t, c.TelegraphAuthor, "HN Digest")
+}
+
+// researchSettings is the research part of Config in a form that compares with ==.
+type researchSettings struct {
+	Enabled                          bool
+	DailyLimit, UserLimit, SiteLimit int
+}
+
+func researchPart(c *Config) researchSettings {
+	return researchSettings{c.ResearchEnabled, c.ResearchDailyLimit, c.ResearchUserDailyLimit, c.ResearchSiteDailyLimit}
+}
+
+func TestResearchParsing(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want researchSettings
+	}{
+		{"defaults: off, 10 a day, 3 per user, 4 from the site", nil, researchSettings{false, 10, 3, 4}},
+		{"enabled", map[string]string{"RESEARCH_ENABLED": "true"}, researchSettings{true, 10, 3, 4}},
+		{"enabled accepts 1", map[string]string{"RESEARCH_ENABLED": "1"}, researchSettings{true, 10, 3, 4}},
+		{"explicitly off", map[string]string{"RESEARCH_ENABLED": "false"}, researchSettings{false, 10, 3, 4}},
+		{"blank values take the defaults", map[string]string{"RESEARCH_ENABLED": " ", "RESEARCH_DAILY_LIMIT": "",
+			"RESEARCH_USER_DAILY_LIMIT": "  ", "RESEARCH_SITE_DAILY_LIMIT": " "}, researchSettings{false, 10, 3, 4}},
+		{"limits overridden and trimmed", map[string]string{"RESEARCH_ENABLED": " true ", "RESEARCH_DAILY_LIMIT": " 25 ",
+			"RESEARCH_USER_DAILY_LIMIT": "1", "RESEARCH_SITE_DAILY_LIMIT": " 2 "}, researchSettings{true, 25, 1, 2}},
+		{"a user limit above the daily one is allowed", map[string]string{"RESEARCH_DAILY_LIMIT": "2",
+			"RESEARCH_USER_DAILY_LIMIT": "5"}, researchSettings{false, 2, 5, 4}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnv(t, with(serviceSecrets, tc.env))
+			for _, run := range []struct {
+				name string
+				load func() (*Config, error)
+			}{{"Load", Load}, {"LoadForTools", LoadForTools}} {
+				cfg, err := run.load()
+				if err != nil {
+					t.Fatalf("%s: %v", run.name, err)
+				}
+				if got := researchPart(cfg); got != tc.want {
+					t.Errorf("%s: got %+v, want %+v", run.name, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestResearchParsingErrors(t *testing.T) {
+	cases := []struct {
+		env     map[string]string
+		wantErr string
+	}{
+		{map[string]string{"RESEARCH_ENABLED": "yes please"}, "RESEARCH_ENABLED"},
+		{map[string]string{"RESEARCH_DAILY_LIMIT": "0"}, "RESEARCH_DAILY_LIMIT"},
+		{map[string]string{"RESEARCH_DAILY_LIMIT": "-1"}, "RESEARCH_DAILY_LIMIT"},
+		{map[string]string{"RESEARCH_DAILY_LIMIT": "ten"}, "RESEARCH_DAILY_LIMIT"},
+		{map[string]string{"RESEARCH_DAILY_LIMIT": "2.5"}, "RESEARCH_DAILY_LIMIT"},
+		{map[string]string{"RESEARCH_USER_DAILY_LIMIT": "0"}, "RESEARCH_USER_DAILY_LIMIT"},
+		{map[string]string{"RESEARCH_USER_DAILY_LIMIT": "three"}, "RESEARCH_USER_DAILY_LIMIT"},
+		{map[string]string{"RESEARCH_SITE_DAILY_LIMIT": "0"}, "RESEARCH_SITE_DAILY_LIMIT"},
+		{map[string]string{"RESEARCH_SITE_DAILY_LIMIT": "few"}, "RESEARCH_SITE_DAILY_LIMIT"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.wantErr+"="+firstValue(tc.env), func(t *testing.T) {
+			setEnv(t, with(serviceSecrets, tc.env))
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Load error = %v, want one mentioning %s", err, tc.wantErr)
+			}
+			_, err = LoadForTools()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("LoadForTools error = %v, want one mentioning %s", err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func expect[T comparable](t *testing.T, got, want T) {

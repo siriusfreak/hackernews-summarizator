@@ -33,6 +33,9 @@ type Client struct {
 	// retryBackoff is the pause before re-sending an upload after a network
 	// error (multiplied by the attempt number); tests shrink it.
 	retryBackoff time.Duration
+	// researchButton puts the research button under feed posts
+	// (WithResearchButton).
+	researchButton bool
 }
 
 // Option adjusts a Client built by NewClientWithOptions.
@@ -95,6 +98,10 @@ func (c *Client) ChatID() string { return c.chatID }
 // Token returns the bot token (used by the long-polling listener).
 func (c *Client) Token() string { return c.token }
 
+// APIBase returns the Bot API origin the client talks to, so the listener
+// polls the same server the client posts to (the public API, or a test's).
+func (c *Client) APIBase() string { return c.apiBase }
+
 type sendMessageRequest struct {
 	ChatID                string `json:"chat_id"`
 	Text                  string `json:"text"`
@@ -102,6 +109,10 @@ type sendMessageRequest struct {
 	DisableWebPagePreview bool   `json:"disable_web_page_preview"`
 	ReplyToMessageID      int64  `json:"reply_to_message_id,omitempty"`
 	AllowSendWithoutReply bool   `json:"allow_sending_without_reply,omitempty"`
+	// ReplyParameters is the current form of a reply; the two legacy fields
+	// above stay for the posts that already use them.
+	ReplyParameters *replyParameters      `json:"reply_parameters,omitempty"`
+	ReplyMarkup     *inlineKeyboardMarkup `json:"reply_markup,omitempty"`
 }
 
 type telegramResponse struct {
@@ -115,14 +126,21 @@ type telegramResponse struct {
 	} `json:"parameters"`
 }
 
-// Publish sends a summary to the default chat (the scheduled feed).
-func (c *Client) Publish(ctx context.Context, summary domain.Summary) error {
-	return c.send(ctx, sendMessageRequest{
+// Publish sends a summary to the default chat (the scheduled feed) and
+// returns the post's message id: the story's deep dive is later announced as
+// a reply to it, and its research button is turned into a link to the result.
+// With WithResearchButton the post carries that button (see researchKeyboard).
+func (c *Client) Publish(ctx context.Context, summary domain.Summary) (int64, error) {
+	msg := sendMessageRequest{
 		ChatID:                c.chatID,
 		Text:                  formatMessage(summary, c.siteBaseURL, c.ivRHash),
 		ParseMode:             "HTML",
 		DisableWebPagePreview: false,
-	})
+	}
+	if c.researchButton {
+		msg.ReplyMarkup = researchKeyboard(summary.SourceName, summary.StoryID)
+	}
+	return c.sendReturningID(ctx, msg)
 }
 
 // PublishReply posts a summary as a reply to a specific message in the default chat.
@@ -208,10 +226,21 @@ func (c *Client) callAPI(ctx context.Context, method string, payload any, msgID 
 			}
 		}
 
-		return fmt.Errorf("telegram error %d: %s", resp.StatusCode, tgResp.Description)
+		return &APIError{Code: resp.StatusCode, Description: tgResp.Description}
 	}
 
 	return fmt.Errorf("telegram: max retries exceeded")
+}
+
+// APIError is a request the Bot API answered and refused. Callers match on
+// Description for the few refusals that mean success (see SetPostButtonURL).
+type APIError struct {
+	Code        int
+	Description string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("telegram error %d: %s", e.Code, e.Description)
 }
 
 type pinRequest struct {
