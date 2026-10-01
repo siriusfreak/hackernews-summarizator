@@ -26,6 +26,7 @@ import (
 	"hackernews-summarizator/internal/audio"
 	"hackernews-summarizator/internal/domain"
 	"hackernews-summarizator/internal/model/openaicompat"
+	"hackernews-summarizator/internal/podcast/voices"
 	"hackernews-summarizator/internal/publisher/telegram"
 	"hackernews-summarizator/internal/store/postgres"
 	"hackernews-summarizator/internal/stt"
@@ -40,12 +41,13 @@ import (
 //
 //	docker run -d --rm --name podcast-e2e-pg -e POSTGRES_PASSWORD=postgres -p 55434:5432 postgres:16-alpine
 //	PODCAST_E2E=1 PODCAST_E2E_PG_URL=postgres://postgres:postgres@localhost:55434/postgres?sslmode=disable \
-//	  TTS_BASE_URL=https://tts.i.siriusfrk.me/v1 WHISPER_BASE_URL=https://whisper.i.siriusfrk.me/v1 \
+//	  [TTS_PROFILE=ru TTS_BASE_URL=https://tts-ru.i.siriusfrk.me/v1] WHISPER_BASE_URL=https://whisper.i.siriusfrk.me/v1 \
 //	  [PODCAST_E2E_SCRIPT=script.txt | NEBIUS_API_KEY=…] [PODCAST_E2E_OUT=dir] \
 //	  go test -run TestE2EWorker -timeout 30m -v ./internal/podcast/
 //
 // With PODCAST_E2E_SCRIPT the LLM is skipped and that script is rendered;
-// otherwise the real writer and judge write one.
+// otherwise the real writer and judge write one. TTS_PROFILE=de renders with
+// the German-tuned model (https://tts.i.siriusfrk.me/v1, vivian and aiden).
 func TestE2EWorker(t *testing.T) {
 	if os.Getenv("PODCAST_E2E") != "1" {
 		t.Skip("set PODCAST_E2E=1 (and PODCAST_E2E_PG_URL) to run the end-to-end worker test")
@@ -61,7 +63,21 @@ func TestE2EWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	show := Show{Name: "Дайджест Хакер Ньюс", Hosts: [2]Host{{"Марина", "vivian"}, {"Олег", "aiden"}}}
+	profile := scriptLiveEnv("TTS_PROFILE", ProfileRussian)
+	qa, err := QAProfileFor(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	show := Show{Name: "Дайджест Хакер Ньюс", Hosts: [2]Host{{"Марина", tts.ServerVoice("vivian")}, {"Олег", tts.ServerVoice("aiden")}}}
+	defaultTTS := "https://tts.i.siriusfrk.me/v1"
+	if profile == ProfileRussian {
+		oleg, err := voices.Parse("ref:ruls-2826")
+		if err != nil {
+			t.Fatal(err)
+		}
+		show.Hosts = [2]Host{{"Марина", tts.ServerVoice("albus865")}, {"Олег", oleg}}
+		defaultTTS = "https://tts-ru.i.siriusfrk.me/v1"
+	}
 
 	// Store: a fresh database, migrated by the production code path.
 	dsn := e2eDatabase(t, pgURL)
@@ -95,9 +111,9 @@ func TestE2EWorker(t *testing.T) {
 	pub := telegram.NewClientWithOptions("E2E-TOKEN", "-100123", "https://digest.example", "", telegram.WithAPIBase(tgSrv.URL))
 
 	// Renderer: the real TTS and whisper.
-	ttsURL := scriptLiveEnv("TTS_BASE_URL", "https://tts.i.siriusfrk.me/v1")
+	ttsURL := scriptLiveEnv("TTS_BASE_URL", defaultTTS)
 	whisperURL := scriptLiveEnv("WHISPER_BASE_URL", "https://whisper.i.siriusfrk.me/v1")
-	r := NewRenderer(tts.New(ttsURL, "Russian", logger), show, logger,
+	r := NewRenderer(tts.New(ttsURL, "Russian", logger), show, logger, WithQAProfile(qa),
 		WithTranscriber(stt.New(whisperURL, "deepdml/faster-whisper-large-v3-turbo-ct2", "ru", logger)))
 
 	dir := os.Getenv("PODCAST_E2E_OUT")

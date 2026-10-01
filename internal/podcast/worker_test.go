@@ -266,7 +266,7 @@ func (f *workerFakeProduce) count() int {
 	return len(f.calls)
 }
 
-var workerShow = Show{Name: "Дайджест Хакер Ньюс", Hosts: [2]Host{{Name: "Марина", Voice: "vivian"}, {Name: "Олег", Voice: "aiden"}}}
+var workerShow = Show{Name: "Дайджест Хакер Ньюс", Hosts: [2]Host{{Name: "Марина", Voice: tts.ServerVoice("vivian")}, {Name: "Олег", Voice: tts.ServerVoice("aiden")}}}
 
 type workerRig struct {
 	clock   *workerClock

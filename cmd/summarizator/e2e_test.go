@@ -106,7 +106,8 @@ func TestE2EResearch(t *testing.T) {
 		"DIGEST_ENABLED":   "false", // no scheduled daily run in the middle of the test
 		"PODCAST_ENABLED":  "true",
 		"PODCAST_DIR":      out,
-		"TTS_BASE_URL":     envOr("TTS_BASE_URL", "https://tts.i.siriusfrk.me/v1"),
+		"TTS_PROFILE":      envOr("TTS_PROFILE", "ru"),
+		"TTS_BASE_URL":     envOr("TTS_BASE_URL", "https://tts-ru.i.siriusfrk.me/v1"),
 		"WHISPER_BASE_URL": envOr("WHISPER_BASE_URL", "https://whisper.i.siriusfrk.me/v1"),
 		"RESEARCH_ENABLED": "true",
 	})
@@ -242,7 +243,10 @@ func TestE2EResearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	show := pipeline.ShowFrom(cfg)
+	show, err := pipeline.ShowFrom(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantCaption := podcast.FramingFor(domain.DigestStory).Caption(d.Title, d.URL, show, time.Duration(p.DurationSec)*time.Second)
 	f := upload.Fields
 	t.Logf("episode: %s, %d s, %d bytes; caption %q", name, p.DurationSec, len(mp3), f["caption"])

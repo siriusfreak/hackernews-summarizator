@@ -138,14 +138,18 @@ func runDigestLoop(ctx context.Context, gen *digest.Generator, st *postgres.Stor
 const shutdownWait = 20 * time.Second
 
 // newPodcastWorker builds the podcast worker. It returns nil when the episode
-// directory cannot be created: the digest, the deep dives and the site must
-// not depend on the podcast.
+// directory cannot be created or the pipeline cannot be built: the digest, the
+// deep dives and the site must not depend on the podcast.
 func newPodcastWorker(cfg *config.Config, st *postgres.Store, judge adkmodel.LLM, pub *telegram.Client, logger *slog.Logger) *podcast.Worker {
 	if err := os.MkdirAll(cfg.PodcastDir, 0o755); err != nil {
 		logger.Error("podcast disabled: cannot create its directory", "dir", cfg.PodcastDir, "err", err)
 		return nil
 	}
-	pl := pipeline.Build(cfg, judge, logger)
+	pl, err := pipeline.Build(cfg, judge, logger)
+	if err != nil {
+		logger.Error("podcast disabled: cannot build its pipeline", "err", err)
+		return nil
+	}
 	worker := podcast.NewWorker(podcast.WorkerConfig{
 		Dir:         cfg.PodcastDir,
 		SiteBaseURL: cfg.SiteBaseURL,
@@ -159,7 +163,8 @@ func newPodcastWorker(cfg *config.Config, st *postgres.Store, judge adkmodel.LLM
 		whisper = "off"
 	}
 	logger.Info("podcast enabled", "dir", cfg.PodcastDir, "show", cfg.PodcastShowName,
-		"hosts", cfg.PodcastHosts, "voices", cfg.PodcastVoices, "tts", cfg.TTSBaseURL, "tts_language", cfg.TTSLanguage,
+		"hosts", cfg.PodcastHosts, "voices", cfg.PodcastVoices, "tts_profile", cfg.TTSProfile, "tts", cfg.TTSBaseURL,
+		"tts_language", cfg.TTSLanguage,
 		"whisper", whisper, "whisper_model", cfg.WhisperModel, "writer_model", cfg.NebiusModel,
 		"writer_effort", cfg.PodcastReasoningEffort, "writer_fallback", cfg.FallbackModel,
 		"writer_fallback_effort", cfg.ReasoningEffort, "judge", cfg.JudgeModel,

@@ -7,9 +7,17 @@
 //
 // It writes <out>/<slug>.txt (the script, as soon as it exists),
 // <out>/<slug>.mp3 and <out>/<slug>.json (stats and wall time per stage).
+// The writer, judge and renderer are built exactly as the service builds them
+// (internal/podcast/pipeline), so TTS_PROFILE, TTS_BASE_URL and
+// PODCAST_VOICES pick the TTS model and voices the same way.
+//
 // -script renders an existing script file instead of calling the LLM, for
-// fast audio iteration. The writer, judge and renderer are built exactly as
-// the service builds them (internal/podcast/pipeline).
+// fast audio iteration. It touches no database and needs no API key: the
+// episode is named after -slug or the script file, and -title / -published
+// fill the tags and caption.
+//
+//	TTS_BASE_URL=https://tts-ru.i.siriusfrk.me/v1 WHISPER_BASE_URL=https://whisper.i.siriusfrk.me/v1 \
+//	  go run ./cmd/podcastdry -script out/2026-09-29-2.txt -out out/ru
 package main
 
 import (
@@ -41,9 +49,11 @@ import (
 const runTimeout = time.Hour
 
 func main() {
-	slug := flag.String("slug", "", "digest slug (default: the newest digest)")
+	slug := flag.String("slug", "", "digest slug (default: the newest digest; with -script, the script's file name)")
 	out := flag.String("out", "out", "output directory")
-	scriptFile := flag.String("script", "", `render this script ("Имя: реплика" lines, blank line between segments) instead of writing one`)
+	scriptFile := flag.String("script", "", `render this script ("Имя: реплика" lines, blank line between segments) instead of writing one; no database`)
+	title := flag.String("title", "", "with -script: the episode title for the tags and caption (default: the slug)")
+	published := flag.String("published", "", "with -script: when the digest was published, RFC 3339 (default: now)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -52,7 +62,13 @@ func main() {
 	ctx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
 
-	if err := run(ctx, logger, *slug, *out, *scriptFile); err != nil {
+	var err error
+	if *scriptFile != "" {
+		err = runScript(ctx, logger, *scriptFile, *slug, *title, *published, *out)
+	} else {
+		err = run(ctx, logger, *slug, *out)
+	}
+	if err != nil {
 		logger.Error("podcastdry failed", "err", err)
 		os.Exit(1)
 	}
@@ -70,6 +86,9 @@ type report struct {
 	Turns       int                 `json:"turns"`
 	Runes       int                 `json:"runes"`
 	RunesPerMin float64             `json:"runesPerMinute"`
+	TTSProfile  string              `json:"ttsProfile"`
+	TTS         string              `json:"tts"`
+	Voices      [2]string           `json:"voices"`
 	WhisperQA   bool                `json:"whisperQA"`
 	Write       *podcast.WriteStats `json:"write,omitempty"`
 	Render      podcast.RenderStats `json:"render"`
@@ -83,17 +102,58 @@ type report struct {
 	Error       string              `json:"error,omitempty"`
 }
 
-func run(ctx context.Context, logger *slog.Logger, slug, outDir, scriptFile string) error {
+// run writes the script of a stored digest and renders it.
+func run(ctx context.Context, logger *slog.Logger, slug, outDir string) error {
 	start := time.Now()
 	cfg, err := config.LoadForTools()
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-
 	d, err := loadDigest(ctx, cfg.DatabaseURL, slug)
 	if err != nil {
 		return err
 	}
+	return produce(ctx, logger, cfg, d, outDir, "", start)
+}
+
+// runScript renders a script file. It reads no digest: the database is never
+// opened, and no model is called, so no API key is needed.
+func runScript(ctx context.Context, logger *slog.Logger, scriptFile, slug, title, published, outDir string) error {
+	start := time.Now()
+	cfg, err := config.LoadForRender()
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	d, err := scriptDigest(scriptFile, slug, title, published)
+	if err != nil {
+		return err
+	}
+	return produce(ctx, logger, cfg, d, outDir, scriptFile, start)
+}
+
+// scriptDigest stands in for the stored digest of a script file: only its
+// name, title, URL and date reach the files and the caption.
+func scriptDigest(scriptFile, slug, title, published string) (domain.Digest, error) {
+	if slug == "" {
+		slug = strings.TrimSuffix(filepath.Base(scriptFile), filepath.Ext(scriptFile))
+	}
+	if title == "" {
+		title = slug
+	}
+	d := domain.Digest{Slug: slug, Title: title, PublishedAt: time.Now()}
+	if published != "" {
+		t, err := time.Parse(time.RFC3339, published)
+		if err != nil {
+			return domain.Digest{}, fmt.Errorf("-published %q: want RFC 3339, like 2026-09-29T18:08:40Z", published)
+		}
+		d.PublishedAt = t
+	}
+	return d, nil
+}
+
+// produce renders d's episode: from scriptFile when set, else from a script
+// the writer writes now.
+func produce(ctx context.Context, logger *slog.Logger, cfg *config.Config, d domain.Digest, outDir, scriptFile string, start time.Time) error {
 	if d.URL == "" {
 		d.URL = strings.TrimRight(cfg.SiteBaseURL, "/") + "/digests/" + d.Slug
 	}
@@ -101,14 +161,20 @@ func run(ctx context.Context, logger *slog.Logger, slug, outDir, scriptFile stri
 	if d.Slug != "" && !strings.ContainsAny(d.Slug, `/\`) && d.Slug != ".." {
 		name = d.Slug
 	}
-	logger.Info("digest loaded", "slug", d.Slug, "title", d.Title, "published", d.PublishedAt, "article_runes", len([]rune(d.Article)))
+	logger.Info("digest", "slug", d.Slug, "title", d.Title, "published", d.PublishedAt, "article_runes", len([]rune(d.Article)))
 
-	pl := pipeline.Build(cfg, judgeLLM(cfg, logger), logger)
+	pl, err := pipeline.Build(cfg, judgeLLM(cfg, logger), logger)
+	if err != nil {
+		return fmt.Errorf("pipeline: %w", err)
+	}
+	logger.Info("tts", "profile", cfg.TTSProfile, "url", cfg.TTSBaseURL, "voices", cfg.PodcastVoices,
+		"whisper", cfg.WhisperBaseURL)
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return fmt.Errorf("output directory: %w", err)
 	}
 	base := filepath.Join(outDir, name)
-	rep := report{Slug: d.Slug, Title: d.Title, Episode: pl.Writer.EpisodeLabel(d), MP3: base + ".mp3", WhisperQA: pl.WhisperQA}
+	rep := report{Slug: d.Slug, Title: d.Title, Episode: pl.Writer.EpisodeLabel(d), MP3: base + ".mp3",
+		TTSProfile: cfg.TTSProfile, TTS: cfg.TTSBaseURL, Voices: cfg.PodcastVoices, WhisperQA: pl.WhisperQA}
 
 	// As Produce does: a TTS that is down or lacks a host's voice fails the
 	// run in a second, before the LLM script is paid for.
@@ -168,10 +234,12 @@ func run(ctx context.Context, logger *slog.Logger, slug, outDir, scriptFile stri
 
 	logger.Info("DRY RUN: would post to Telegram (not posted)", "file", podcast.FileName(d),
 		"reply_to_announcement", d.AnnounceMessageID, "caption", rep.Caption)
-	fmt.Printf("episode:  %s\nmp3:      %s (%.1f min, %.1f MB, true peak %.1f dBTP measured=%v, %d encodes, trim %.1f dB)\nscript:   %s (%d turns, %d runes, %.0f runes/min)\nstats:    %s\nwall:     write %.0fs, render %.0fs, encode %.1fs, total %.0fs\n",
+	rs := rep.Render
+	fmt.Printf("episode:  %s\nmp3:      %s (%.1f min, %.1f MB, true peak %.1f dBTP measured=%v, %d encodes, trim %.1f dB)\nscript:   %s (%d turns, %d runes, %.0f runes/min)\nqa:       %d takes rejected %v, %d least-bad, %d dropped, %d kept with a word at the end unheard (per-chunk records: render.ChunkQA)\nstats:    %s\nwall:     write %.0fs, render %.0fs, encode %.1fs, total %.0fs\n",
 		rep.Episode, rep.MP3, res.Duration.Minutes(), float64(res.SizeBytes)/1e6, rep.Encode.TruePeak, rep.Encode.Measured,
-		rep.Encode.Encodes, rep.Encode.Trim, rep.Script, rep.Turns, rep.Runes,
-		rep.RunesPerMin, base+".json", rep.WriteSec, rep.RenderSec, rep.EncodeSec, rep.TotalSec)
+		rep.Encode.Encodes, rep.Encode.Trim, rep.Script, rep.Turns, rep.Runes, rep.RunesPerMin,
+		rs.Retries, rs.Rejected, rs.LeastBad, rs.DroppedPieces, rs.TailNearMiss,
+		base+".json", rep.WriteSec, rep.RenderSec, rep.EncodeSec, rep.TotalSec)
 	return nil
 }
 

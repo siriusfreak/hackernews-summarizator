@@ -47,7 +47,10 @@ func TestLiveWriterFallback(t *testing.T) {
 	}
 	judge := openaicompat.NewFallback(openaicompat.New(cfg.NebiusAPIKey, cfg.JudgeModel, cfg.NebiusBaseURL, judgeOpts...),
 		openaicompat.New(cfg.NebiusAPIKey, cfg.FallbackModel, cfg.NebiusBaseURL, judgeOpts...), logger)
-	pl := Build(cfg, judge, logger)
+	pl, err := Build(cfg, judge, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	article, err := os.ReadFile("../testdata/digest_2026-09-29-2.md")
 	if err != nil {

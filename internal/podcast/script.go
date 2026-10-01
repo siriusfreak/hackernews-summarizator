@@ -14,12 +14,16 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"hackernews-summarizator/internal/tts"
 )
 
 // Host is one voice of the show.
 type Host struct {
-	Name  string // spoken name, e.g. "Марина"; also the label in Script.String
-	Voice string // TTS voice id, e.g. "vivian"
+	Name string // spoken name, e.g. "Марина"; also the label in Script.String
+	// Voice is the TTS voice: one the server offers by name ("albus865"), or
+	// a reference recording cloned per request (see package voices).
+	Voice tts.Voice
 }
 
 // Show is the fixed cast of the podcast.

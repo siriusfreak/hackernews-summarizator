@@ -12,7 +12,12 @@ import (
 // stumble on (r2 normalizer rules 1–9):
 //
 //  1. compose ё/й, drop combining accents (U+0301 raised CER from 0.011 to
-//     0.056–0.155), soft hyphens and zero-width characters;
+//     0.056–0.155 on the German-tuned model), soft hyphens and zero-width
+//     characters. The Russian model does follow U+0301, but its tts-ru-prep
+//     sidecar puts RUAccent's marks into every request itself and lets marks
+//     already in the text win; the writer's marks would be unchecked guesses,
+//     so they go here too and the sidecar re-marks the text. Homographs are
+//     kept out of the script by the writer's rules instead;
 //  2. flatten newlines/tabs; drop a leading speaker label — only A/B/А/В/Б or
 //     «Ведущая/Ведущий», because a generic "Word:" rule would delete real
 //     openings like «Возражение: …» (host names are stripped by the Writer,
@@ -306,6 +311,13 @@ func upperFirstRune(s string) string {
 // slow outlier reaches near 965 characters, so 600 is the safe ceiling; single
 // short utterances («Ага.», «Хм.») ran away or were misread, so a piece under
 // ~40 runes is merged into a neighbour whenever the ceiling allows.
+//
+// The Russian model keeps the same sizes. Its context leaves 1939 output
+// tokens for albus865 and 1934 for the ruls-2826 clone (the reference takes
+// 114 tokens of prompt), ~155 s or 1,500–1,700 runes, so the context does not
+// bind; losing text does: no take lost any up to 576 runes (ruls-2826) or 800
+// (albus865), 1 of 4 did at 800 (ruls-2826), and 27 of 51 from 1,000 up
+// skipped sentences. 600 stays the ceiling, never above 800.
 const (
 	ChunkTargetRunes = 400
 	ChunkMaxRunes    = 600

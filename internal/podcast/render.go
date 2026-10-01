@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -21,9 +22,10 @@ import (
 	"hackernews-summarizator/internal/tts"
 )
 
-// Speaker synthesizes one chunk of text. *tts.Client implements it.
+// Speaker synthesizes one chunk of text in a voice. *tts.Client implements
+// it.
 type Speaker interface {
-	Speak(ctx context.Context, text, voice string) (tts.Speech, error)
+	SpeakAs(ctx context.Context, text string, voice tts.Voice) (tts.Speech, error)
 }
 
 // Transcriber is the renderer's QA ear. *stt.Client implements it.
@@ -75,6 +77,7 @@ type Renderer struct {
 	speaker  Speaker
 	ear      Transcriber // nil = QA by whisper off
 	show     Show
+	qa       QAProfile
 	logger   *slog.Logger
 	ttsSlots int
 	sttSlots int
@@ -89,6 +92,12 @@ type RendererOption func(*Renderer)
 // non-speech renders.
 func WithTranscriber(t Transcriber) RendererOption {
 	return func(r *Renderer) { r.ear = t }
+}
+
+// WithQAProfile sets the TTS model's per-take thresholds (QAProfileFor).
+// The default is the Russian model's.
+func WithQAProfile(p QAProfile) RendererOption {
+	return func(r *Renderer) { r.qa = p }
 }
 
 // WithConcurrency overrides the number of concurrent TTS and whisper
@@ -112,6 +121,7 @@ func NewRenderer(sp Speaker, show Show, logger *slog.Logger, opts ...RendererOpt
 	r := &Renderer{
 		speaker:  sp,
 		show:     show,
+		qa:       qaRussian,
 		logger:   logger,
 		ttsSlots: defaultTTSSlots,
 		sttSlots: defaultSTTSlots,
@@ -122,6 +132,9 @@ func NewRenderer(sp Speaker, show Show, logger *slog.Logger, opts ...RendererOpt
 	}
 	return r
 }
+
+// QA is the TTS profile the renderer checks takes by.
+func (r *Renderer) QA() QAProfile { return r.qa }
 
 // voiceLister is the TTS service's cheap health check; *tts.Client
 // implements it (GET /audio/voices).
@@ -135,9 +148,11 @@ type voiceLister interface {
 // worker attempt. An unreachable service wraps tts.ErrUnavailable. A voice
 // the server does not list is a configuration error the render would only
 // meet as a 400 on every chunk; names match case-insensitively, as the server
-// accepts «Vivian» for «vivian». Any other failure of the voices endpoint (a
-// 404, an odd body) is logged and let through: a quirk of that endpoint must
-// not block every episode. A Speaker with no voices list always passes.
+// accepts «Vivian» for «vivian». A reference voice travels in the request and
+// is never listed, so it is not looked up (the list is still fetched, as the
+// health check). Any other failure of the voices endpoint (a 404, an odd body)
+// is logged and let through: a quirk of that endpoint must not block every
+// episode. A Speaker with no voices list always passes.
 func (r *Renderer) Preflight(ctx context.Context) error {
 	vl, ok := r.speaker.(voiceLister)
 	if !ok {
@@ -156,9 +171,12 @@ func (r *Renderer) Preflight(ctx context.Context) error {
 		return nil
 	}
 	for _, h := range r.show.Hosts {
-		if !slices.ContainsFunc(voices, func(v string) bool { return strings.EqualFold(v, h.Voice) }) {
+		if h.Voice.Ref != nil {
+			continue
+		}
+		if !slices.ContainsFunc(voices, func(v string) bool { return strings.EqualFold(v, h.Voice.Name) }) {
 			return fmt.Errorf("tts preflight: voice %q of host %s is not offered by the TTS server (it has %s)",
-				h.Voice, h.Name, strings.Join(voices, ", "))
+				h.Voice.Name, h.Name, strings.Join(voices, ", "))
 		}
 	}
 	return nil
@@ -180,10 +198,50 @@ type RenderStats struct {
 	Transcribed    int  // whisper checks made
 	WhisperSkipped int  // candidates left unchecked because whisper failed
 	WhisperOff     bool // whisper was switched off mid-render after repeated failures
-	Speech         time.Duration
-	Duration       time.Duration
-	Elapsed        time.Duration
+	// TailNearMiss counts kept takes that passed the tail check although
+	// whisper missed one of their last content words (hearing.nearMiss):
+	// mostly whisper skipping a word, now and then a lost last word the
+	// checks could not prove. Each one is logged at Info.
+	TailNearMiss int
+	Speech       time.Duration
+	Duration     time.Duration
+	Elapsed      time.Duration
+	// ChunkQA is what the checks found on each piece of text, in script
+	// order. The dry run reports it; the production log line leaves it out.
+	ChunkQA []ChunkQA `json:",omitempty"`
 }
+
+// ChunkQA is the QA record of one piece of text: a chunk, or one sentence
+// piece of a re-split chunk. It describes the take kept, or the failed takes
+// of text that was dropped, so a render can be audited without transcribing
+// it again.
+type ChunkQA struct {
+	Chunk     int      `json:"chunk"`           // chunk index in script order, from 0
+	Piece     int      `json:"piece,omitempty"` // sentence piece of a re-split chunk, from 1; 0 = the whole chunk
+	Voice     string   `json:"voice"`
+	Runes     int      `json:"runes"`
+	Kept      string   `json:"kept"`              // ok, least_bad, whole or dropped (the kept* constants)
+	Takes     int      `json:"takes"`             // takes synthesized of this text
+	Reasons   []string `json:"reasons,omitempty"` // checks the kept take failed; for dropped text, every failed take's
+	PitchHz   float64  `json:"pitchHz,omitempty"` // median F0 of the kept take (audio.MedianPitch)
+	Checked   bool     `json:"checked"`           // whisper heard the kept take
+	Recall    float64  `json:"recall"`            // -1 when not checked
+	Missed    int      `json:"missed"`            // content words whisper did not hear
+	TailHeard int      `json:"tailHeard"`         // of the last tailWords content words, heard
+	TailTotal int      `json:"tailTotal"`
+	LastHeard bool     `json:"lastHeard"` // the last content word was heard
+	NearMiss  bool     `json:"nearMiss,omitempty"`
+	Text      string   `json:"text"`
+	Heard     string   `json:"heard,omitempty"` // whisper's transcript of the kept take
+}
+
+// How a piece of text ended up in the episode (ChunkQA.Kept).
+const (
+	keptOK       = "ok"        // a take passed every check
+	keptLeastBad = "least_bad" // every take failed a check; the least-bad one was kept
+	keptWhole    = "whole"     // a re-split lost a sentence; the chunk's least-bad whole take was kept instead
+	keptDropped  = "dropped"   // no take was usable: the text is not in the episode
+)
 
 // Render synthesizes the script and returns mono 16-bit PCM at its sample
 // rate.
@@ -257,6 +315,9 @@ func (r *Renderer) RenderWithStats(ctx context.Context, s Script) ([]int16, int,
 	// Every goroutine has returned: the stats are no longer shared.
 	st = run.stats
 	st.WhisperOff = run.earOff.Load()
+	slices.SortFunc(st.ChunkQA, func(a, b ChunkQA) int {
+		return cmp.Or(cmp.Compare(a.Chunk, b.Chunk), cmp.Compare(a.Piece, b.Piece))
+	})
 
 	if err != nil {
 		st.Elapsed = time.Since(start)
@@ -279,7 +340,7 @@ func (r *Renderer) RenderWithStats(ctx context.Context, s Script) ([]int16, int,
 		"turns", st.Turns, "chunks", st.Chunks, "runes", st.Runes, "requests", st.Requests,
 		"retries", st.Retries, "rejected", st.Rejected, "resplit", st.Resplit, "least_bad", st.LeastBad,
 		"dropped_chunks", st.DroppedChunks, "dropped_pieces", st.DroppedPieces, "dropped_runes", st.DroppedRunes,
-		"whisper_checked", st.Transcribed, "whisper_skipped", st.WhisperSkipped, "whisper_off", st.WhisperOff,
+		"tail_near_miss", st.TailNearMiss, "whisper_checked", st.Transcribed, "whisper_skipped", st.WhisperSkipped, "whisper_off", st.WhisperOff,
 		"speech", st.Speech.Round(time.Second), "duration", st.Duration.Round(time.Second),
 		"elapsed", st.Elapsed.Round(time.Millisecond))
 	return pcm, tts.SampleRate, st, nil
@@ -287,9 +348,10 @@ func (r *Renderer) RenderWithStats(ctx context.Context, s Script) ([]int16, int,
 
 // chunkJob is one TTS chunk in script order.
 type chunkJob struct {
+	index int // in script order, from 0
 	seg   int // segment index: a new segment means a section break
 	host  int
-	voice string
+	voice tts.Voice
 	text  string
 }
 
@@ -304,7 +366,7 @@ func (r *Renderer) plan(s Script) ([]chunkJob, int, error) {
 				return nil, turns, fmt.Errorf("render: turn %d has host %d", turns, t.Host)
 			}
 			voice := r.show.Hosts[t.Host].Voice
-			if voice == "" {
+			if voice.Name == "" && voice.Ref == nil {
 				return nil, turns, fmt.Errorf("render: host %d has no voice", t.Host)
 			}
 			pieces := Chunks(ForSpeech(t.Text), r.maxRunes)
@@ -317,7 +379,7 @@ func (r *Renderer) plan(s Script) ([]chunkJob, int, error) {
 					continue
 				}
 				said = true
-				jobs = append(jobs, chunkJob{seg: si, host: t.Host, voice: voice, text: p})
+				jobs = append(jobs, chunkJob{index: len(jobs), seg: si, host: t.Host, voice: voice, text: p})
 			}
 			if !said {
 				r.logger.Warn("podcast: turn has nothing to say after cleanup, skipped", "turn", turns, "text", clip(t.Text, 80))
@@ -392,11 +454,24 @@ type candidate struct {
 	dur      time.Duration
 	reasons  []string
 	unusable bool    // error, truncated, runaway or no speech: never kept
-	final    bool    // the server rejected the request itself: retrying the same text is pointless
+	final    bool    // retrying the same text is pointless: the server rejected the request, or the context ran out
 	recall   float64 // -1 when whisper did not check this take
+	pitchHz  float64 // median F0 of the trimmed take, 0 when not measured
+
+	// What whisper heard, when it checked the take (checked).
+	checked    bool
+	heard      hearing
+	transcript string
 }
 
 func (c candidate) ok() bool { return len(c.reasons) == 0 }
+
+// lostTail: whisper did not hear the take's last words, so its end is
+// probably missing.
+func (c candidate) lostTail() bool { return slices.Contains(c.reasons, reasonTail) }
+
+// offVoice: the take's pitch left its voice's band.
+func (c candidate) offVoice() bool { return slices.Contains(c.reasons, reasonVoice) }
 
 // acceptable says whether a failed take may still be kept as a last resort:
 // its audio is complete and, if whisper heard it, mostly intelligible.
@@ -407,17 +482,19 @@ func (c candidate) acceptable() bool {
 // renderChunk renders one chunk into one or more levelled pieces (several
 // when it had to be re-split), or none when it was dropped.
 func (rn *renderRun) renderChunk(ctx context.Context, job chunkJob) ([][]int16, error) {
-	pcm, whole, err := rn.synthesize(ctx, job.text, job.voice, chunkAttempts)
+	good, whole, err := rn.synthesize(ctx, job.text, job.voice, chunkAttempts)
 	if err != nil {
 		return nil, err
 	}
-	if pcm != nil {
-		return [][]int16{level(pcm)}, nil
+	if good != nil {
+		rn.record(job, 0, job.text, keptOK, *good, len(whole)+1)
+		return [][]int16{level(good.pcm)}, nil
 	}
 	if pieces := resplitPieces(job.text, rn.r.maxRunes); len(pieces) > 1 {
 		return rn.resplit(ctx, job, pieces, whole)
 	}
-	if pcm = rn.lastResort(job.text, whole); pcm == nil {
+	pcm := rn.lastResort(job, job.text, whole)
+	if pcm == nil {
 		return nil, rn.dropChunk()
 	}
 	return [][]int16{level(pcm)}, nil
@@ -445,9 +522,9 @@ func resplitPieces(text string, maxRunes int) []string {
 // resplitPiece is one re-rendered piece of a chunk.
 type resplitPiece struct {
 	text     string
-	pcm      []int16 // nil when the piece was lost
-	leastBad bool    // kept as a last resort: take is what was kept
-	take     candidate
+	pcm      []int16   // nil when the piece was lost
+	leastBad bool      // kept as a last resort
+	take     candidate // the take kept
 	failed   []candidate
 }
 
@@ -467,15 +544,15 @@ func (rn *renderRun) resplit(ctx context.Context, job chunkJob, texts []string, 
 	pieces := make([]resplitPiece, 0, len(texts))
 	keptRunes, allRunes, lost := 0, 0, false
 	for _, text := range texts {
-		pcm, failed, err := rn.synthesize(ctx, text, job.voice, sentenceAttempts)
+		good, failed, err := rn.synthesize(ctx, text, job.voice, sentenceAttempts)
 		if err != nil {
 			return nil, err
 		}
-		p := resplitPiece{text: text, pcm: pcm, failed: failed}
-		if pcm == nil {
-			if best, ok := bestAcceptable(failed); ok {
-				p.pcm, p.leastBad, p.take = best.pcm, true, best
-			}
+		p := resplitPiece{text: text, failed: failed}
+		if good != nil {
+			p.pcm, p.take = good.pcm, *good
+		} else if best, ok := bestAcceptable(failed); ok {
+			p.pcm, p.leastBad, p.take = best.pcm, true, best
 		}
 		n := utf8.RuneCountInString(text)
 		allRunes += n
@@ -488,22 +565,31 @@ func (rn *renderRun) resplit(ctx context.Context, job chunkJob, texts []string, 
 	}
 
 	if lost {
+		// A whole take that lost its end is no better than the pieces: its
+		// recall can look fine while the last sentence is missing.
 		saved := float64(keptRunes) / float64(max(allRunes, 1))
-		if best, ok := bestAcceptable(whole); ok && (best.recall < 0 || best.recall >= saved) {
+		complete := slices.DeleteFunc(slices.Clone(whole), candidate.lostTail)
+		if best, ok := bestAcceptable(complete); ok && (best.recall < 0 || best.recall >= saved) {
 			rn.keptLeastBad("podcast: a sentence could not be rendered, kept the least-bad whole take instead",
 				job.text, best)
+			rn.record(job, 0, job.text, keptWhole, best, len(whole))
 			return [][]int16{level(best.pcm)}, nil
 		}
 	}
 
 	out := make([][]int16, 0, len(pieces))
-	for _, p := range pieces {
+	for i, p := range pieces {
+		takes := len(p.failed) + btoi(!p.leastBad && p.pcm != nil)
 		switch {
 		case p.pcm == nil:
 			rn.dropped(p.text, p.failed)
+			rn.recordDropped(job, i+1, p.text, p.failed)
 			continue
 		case p.leastBad:
 			rn.keptLeastBad("podcast: kept the least-bad take", p.text, p.take)
+			rn.record(job, i+1, p.text, keptLeastBad, p.take, takes)
+		default:
+			rn.record(job, i+1, p.text, keptOK, p.take, takes)
 		}
 		out = append(out, level(p.pcm))
 	}
@@ -516,9 +602,10 @@ func (rn *renderRun) resplit(ctx context.Context, job chunkJob, texts []string, 
 }
 
 // synthesize tries text up to attempts times and returns the first take that
-// passes every check, or all the failed takes. err is set only for failures
-// that end the render: the TTS service is down, or ctx is done.
-func (rn *renderRun) synthesize(ctx context.Context, text, voice string, attempts int) ([]int16, []candidate, error) {
+// passes every check (nil if none did) and the takes that failed before it.
+// err is set only for failures that end the render: the TTS service is down,
+// or ctx is done.
+func (rn *renderRun) synthesize(ctx context.Context, text string, voice tts.Voice, attempts int) (*candidate, []candidate, error) {
 	var failed []candidate
 	for range attempts {
 		c, err := rn.attempt(ctx, text, voice)
@@ -526,7 +613,7 @@ func (rn *renderRun) synthesize(ctx context.Context, text, voice string, attempt
 			return nil, nil, err
 		}
 		if c.ok() {
-			return c.pcm, failed, nil
+			return &c, failed, nil
 		}
 		rn.update(func(s *RenderStats) {
 			s.Retries++
@@ -535,7 +622,7 @@ func (rn *renderRun) synthesize(ctx context.Context, text, voice string, attempt
 			}
 		})
 		rn.r.logger.Debug("podcast: take rejected", "reasons", c.reasons, "recall", c.recall,
-			"audio", c.dur.Round(10*time.Millisecond), "text", clip(text, 60))
+			"pitch_hz", math.Round(c.pitchHz), "audio", c.dur.Round(10*time.Millisecond), "text", clip(text, 60))
 		failed = append(failed, c)
 		if c.final {
 			break
@@ -545,12 +632,22 @@ func (rn *renderRun) synthesize(ctx context.Context, text, voice string, attempt
 }
 
 // attempt synthesizes one take and runs every check on it.
-func (rn *renderRun) attempt(ctx context.Context, text, voice string) (candidate, error) {
+func (rn *renderRun) attempt(ctx context.Context, text string, voice tts.Voice) (candidate, error) {
+	qa := rn.r.qa
 	runes := utf8.RuneCountInString(text)
 	sp, err := rn.speak(ctx, text, voice)
 	if err != nil {
 		if errors.Is(err, tts.ErrUnavailable) || ctx.Err() != nil {
 			return candidate{}, err
+		}
+		// The Russian model ran out of tokens and sent no audio. A take that
+		// hit max_new_tokens was a runaway and another may not be; one that
+		// filled the context will fill it again.
+		var cut *tts.TruncatedError
+		if errors.As(err, &cut) {
+			rn.r.logger.Warn("podcast: tts generation cut off", "generated", cut.Generated, "budget", cut.Budget,
+				"context_full", cut.ContextFull(), "runes", runes, "text", clip(text, 60))
+			return candidate{reasons: []string{reasonTruncated}, unusable: true, final: cut.ContextFull(), recall: -1}, nil
 		}
 		// The service is up but this request failed: a 4xx is our request's
 		// fault and will fail again as is; a malformed body may not.
@@ -564,7 +661,7 @@ func (rn *renderRun) attempt(ctx context.Context, text, voice string) (candidate
 		c.reasons = append(c.reasons, reasonTruncated)
 		c.unusable = true
 	}
-	if sp.Runaway(runes) {
+	if qa.runaway(sp.OutputTokens, runes) {
 		c.reasons = append(c.reasons, reasonRunaway)
 		c.unusable = true
 	}
@@ -583,11 +680,17 @@ func (rn *renderRun) attempt(ctx context.Context, text, voice string) (candidate
 	if runes >= rateCheckMinRunes && rate < minRunesPerSec {
 		c.reasons = append(c.reasons, reasonSlow)
 	}
-	if rate > maxRunesPerSec {
+	if rate > qa.maxRunesPerSec {
 		c.reasons = append(c.reasons, reasonFast)
 	}
 	if audio.LongestSilence(c.pcm, tts.SampleRate) > maxStall {
 		c.reasons = append(c.reasons, reasonStall)
+	}
+	// Under rateCheckMinRunes a take's pitch says little about the voice: a
+	// lone «Точно!» or «Хм.» of the male voice reaches 204–214 Hz.
+	c.pitchHz, _ = audio.MedianPitch(c.pcm, tts.SampleRate)
+	if b, ok := qa.voiceBand(voice); ok && runes >= rateCheckMinRunes && b.outside(c.pitchHz) {
+		c.reasons = append(c.reasons, reasonVoice)
 	}
 	// Whisper hears every complete take, failed or not: its recall ranks the
 	// takes if none passes.
@@ -597,7 +700,7 @@ func (rn *renderRun) attempt(ctx context.Context, text, voice string) (candidate
 	return c, nil
 }
 
-func (rn *renderRun) speak(ctx context.Context, text, voice string) (tts.Speech, error) {
+func (rn *renderRun) speak(ctx context.Context, text string, voice tts.Voice) (tts.Speech, error) {
 	if err := ctx.Err(); err != nil {
 		return tts.Speech{}, err
 	}
@@ -608,7 +711,7 @@ func (rn *renderRun) speak(ctx context.Context, text, voice string) (tts.Speech,
 	}
 	defer func() { <-rn.tts }()
 	rn.update(func(s *RenderStats) { s.Requests++ })
-	return rn.r.speaker.Speak(ctx, text, voice)
+	return rn.r.speaker.SpeakAs(ctx, text, voice)
 }
 
 // listen runs the whisper checks on c. It only returns ctx's error: whisper
@@ -642,9 +745,15 @@ func (rn *renderRun) listen(ctx context.Context, text string, c *candidate) erro
 	}
 	rn.update(func(s *RenderStats) { s.Transcribed++ })
 
-	c.recall = contentRecall(text, tr.Text)
-	if c.recall < minRecall {
+	qa := rn.r.qa
+	h := hear(text, tr.Text, qa.skipBrandWords)
+	c.checked, c.heard, c.transcript = true, h, tr.Text
+	c.recall = h.recall()
+	if c.recall < minRecall && h.missed() >= qa.minRecallMisses {
 		c.reasons = append(c.reasons, reasonRecall)
+	}
+	if qa.tailCheck && h.tailLost() {
+		c.reasons = append(c.reasons, reasonTail)
 	}
 	if len(tr.Words) > 0 {
 		if tr.Words[0].Start > maxLeadIn {
@@ -678,21 +787,26 @@ func (rn *renderRun) earFailed(err error) {
 	}
 }
 
-// lastResort keeps the least-bad take of text if one is acceptable, else
-// drops the text (returns nil), and counts either outcome.
-func (rn *renderRun) lastResort(text string, failed []candidate) []int16 {
+// lastResort keeps the least-bad take of a chunk if one is acceptable, else
+// drops the text (returns nil), and counts and records either outcome.
+func (rn *renderRun) lastResort(job chunkJob, text string, failed []candidate) []int16 {
 	best, ok := bestAcceptable(failed)
 	if !ok {
 		rn.dropped(text, failed)
+		rn.recordDropped(job, 0, text, failed)
 		return nil
 	}
 	rn.keptLeastBad("podcast: kept the least-bad take", text, best)
+	rn.record(job, 0, text, keptLeastBad, best, len(failed))
 	return best.pcm
 }
 
-// bestAcceptable picks the least-bad acceptable take: the best recall, then
-// the fewest failed checks, then the shortest (drawn-out takes are longer).
-// It only picks; the caller counts what it keeps or drops.
+// bestAcceptable picks the least-bad acceptable take: one that kept its end
+// (a take that lost its last words would drop the end of the text without a
+// trace in the stats), then one in its voice's pitch band (a drifted voice is
+// heard, but the text is all there), then the best recall, then the fewest
+// failed checks, then the shortest (drawn-out takes are longer). It only
+// picks; the caller counts what it keeps or drops.
 func bestAcceptable(failed []candidate) (candidate, bool) {
 	var keep []candidate
 	for _, c := range failed {
@@ -705,6 +819,8 @@ func bestAcceptable(failed []candidate) (candidate, bool) {
 	}
 	return slices.MinFunc(keep, func(a, b candidate) int {
 		return cmp.Or(
+			cmp.Compare(btoi(a.lostTail()), btoi(b.lostTail())),
+			cmp.Compare(btoi(a.offVoice()), btoi(b.offVoice())),
 			cmp.Compare(b.recall, a.recall),
 			cmp.Compare(len(a.reasons), len(b.reasons)),
 			cmp.Compare(a.dur, b.dur),
@@ -715,8 +831,52 @@ func bestAcceptable(failed []candidate) (candidate, bool) {
 // keptLeastBad counts and logs a take kept although it failed a check.
 func (rn *renderRun) keptLeastBad(msg, text string, c candidate) {
 	rn.update(func(s *RenderStats) { s.LeastBad++ })
-	rn.r.logger.Info(msg, "reasons", c.reasons, "recall", c.recall,
+	rn.r.logger.Info(msg, "reasons", c.reasons, "recall", c.recall, "pitch_hz", math.Round(c.pitchHz),
 		"audio", c.dur.Round(10*time.Millisecond), "text", clip(text, 80))
+}
+
+// record files the QA record of a kept take of text (a whole chunk, or its
+// sentence piece piece) and counts and logs it if whisper missed a word at
+// its end although it passed the tail check.
+func (rn *renderRun) record(job chunkJob, piece int, text, kept string, c candidate, takes int) {
+	q := ChunkQA{
+		Chunk: job.index, Piece: piece, Voice: job.voice.Name, Runes: utf8.RuneCountInString(text),
+		Kept: kept, Takes: takes, Reasons: c.reasons, PitchHz: math.Round(c.pitchHz*10) / 10,
+		Checked: c.checked, Recall: c.recall, Text: text, Heard: c.transcript,
+	}
+	if c.checked {
+		h := c.heard
+		q.Missed, q.TailHeard, q.TailTotal, q.LastHeard = h.missed(), h.tailHeard, h.tail, h.lastHeard
+		q.NearMiss = h.nearMiss()
+	}
+	rn.update(func(s *RenderStats) {
+		s.ChunkQA = append(s.ChunkQA, q)
+		if q.NearMiss {
+			s.TailNearMiss++
+		}
+	})
+	if q.NearMiss {
+		rn.r.logger.Info("podcast: take kept although whisper missed a word at its end",
+			"chunk", job.index, "kept", kept, "recall", c.recall, "tail_heard", q.TailHeard, "tail", q.TailTotal,
+			"last_heard", q.LastHeard, "text_end", clipEnd(text, 60), "heard_end", clipEnd(c.transcript, 60))
+	}
+}
+
+// recordDropped files the QA record of text no take could carry.
+func (rn *renderRun) recordDropped(job chunkJob, piece int, text string, failed []candidate) {
+	var reasons []string
+	for _, c := range failed {
+		for _, r := range c.reasons {
+			if !slices.Contains(reasons, r) {
+				reasons = append(reasons, r)
+			}
+		}
+	}
+	q := ChunkQA{
+		Chunk: job.index, Piece: piece, Voice: job.voice.Name, Runes: utf8.RuneCountInString(text),
+		Kept: keptDropped, Takes: len(failed), Reasons: reasons, Recall: -1, Text: text,
+	}
+	rn.update(func(s *RenderStats) { s.ChunkQA = append(s.ChunkQA, q) })
 }
 
 // dropped counts and logs text that no take could carry.
@@ -768,4 +928,20 @@ func clip(s string, n int) string {
 		return s
 	}
 	return string([]rune(s)[:n]) + "…"
+}
+
+// clipEnd keeps the last n runes of s, for a log line about its end.
+func clipEnd(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return "…" + string(r[len(r)-n:])
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

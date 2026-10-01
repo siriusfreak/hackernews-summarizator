@@ -87,12 +87,22 @@ spec:
               value: "true"
             - name: PODCAST_DIR
               value: "/data/podcasts"
+            # The native Russian TTS (Qwen3-TTS 1.7B Base + ru-stress LoRA,
+            # stack qwen3-tts-ru): Марина on its preset albus865, Олег cloned
+            # per request from the reference embedded in the binary
+            # (internal/podcast/voices/ruls-2826). TTS_PROFILE picks the QA
+            # thresholds measured on that model. Back to the German-tuned
+            # 0.6B: TTS_PROFILE=de,
+            # TTS_BASE_URL=http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1,
+            # PODCAST_VOICES=vivian,aiden.
+            - name: TTS_PROFILE
+              value: "ru"
             - name: TTS_BASE_URL
-              value: "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1"
+              value: "http://qwen3-tts-ru.qwen3-tts-ru.svc.cluster.local:8000/v1"
             - name: WHISPER_BASE_URL
               value: "http://whisper.whisper.svc.cluster.local:8000/v1"
             - name: PODCAST_VOICES
-              value: "vivian,aiden"
+              value: "albus865,ref:ruls-2826"
             - name: PODCAST_HOSTS
               value: "Марина,Олег"
             - name: PODCAST_SHOW_NAME

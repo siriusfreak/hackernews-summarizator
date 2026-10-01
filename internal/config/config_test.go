@@ -15,7 +15,7 @@ var configKeys = []string{
 	"FETCH_INTERVAL", "TOP_N", "MAX_TOOL_CALLS", "TELEGRAPH_TOKEN", "TELEGRAPH_AUTHOR",
 	"SITE_BASE_URL", "TELEGRAM_IV_RHASH", "WEB_LISTEN_ADDR", "DIGEST_ENABLED", "REASONING_EFFORT",
 	"MODEL_MAX_TOKENS", "DIGEST_AT", "DIGEST_TZ",
-	"PODCAST_ENABLED", "TTS_BASE_URL", "TTS_LANGUAGE", "WHISPER_BASE_URL", "WHISPER_MODEL",
+	"PODCAST_ENABLED", "TTS_PROFILE", "TTS_BASE_URL", "TTS_LANGUAGE", "WHISPER_BASE_URL", "WHISPER_MODEL",
 	"PODCAST_DIR", "PODCAST_VOICES", "PODCAST_HOSTS", "PODCAST_SHOW_NAME", "PODCAST_LOOKBACK",
 	"PODCAST_REASONING_EFFORT",
 	"RESEARCH_ENABLED", "RESEARCH_DAILY_LIMIT", "RESEARCH_USER_DAILY_LIMIT", "RESEARCH_SITE_DAILY_LIMIT",
@@ -60,12 +60,13 @@ func TestPodcastDefaults(t *testing.T) {
 	}
 	want := podcastSettings{
 		Enabled:     false,
-		TTSBaseURL:  "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1",
+		TTSProfile:  "ru",
+		TTSBaseURL:  "http://qwen3-tts-ru.qwen3-tts-ru.svc.cluster.local:8000/v1",
 		TTSLanguage: "Russian",
 		WhisperURL:  "http://whisper.whisper.svc.cluster.local:8000/v1",
 		WhisperMod:  "deepdml/faster-whisper-large-v3-turbo-ct2",
 		Dir:         "/data/podcasts",
-		Voices:      [2]string{"vivian", "aiden"},
+		Voices:      [2]string{"albus865", "ref:ruls-2826"},
 		Hosts:       [2]string{"Марина", "Олег"},
 		Show:        "Дайджест Хакер Ньюс",
 		Lookback:    12 * time.Hour,
@@ -76,20 +77,56 @@ func TestPodcastDefaults(t *testing.T) {
 	}
 }
 
+// TTS_PROFILE switches the model, and with it the server and voices left
+// unset; whatever is set explicitly stays.
+func TestTTSProfiles(t *testing.T) {
+	cases := []struct {
+		name                 string
+		env                  map[string]string
+		profile, url, v0, v1 string
+	}{
+		{"default is the Russian model", nil,
+			"ru", "http://qwen3-tts-ru.qwen3-tts-ru.svc.cluster.local:8000/v1", "albus865", "ref:ruls-2826"},
+		{"German model", map[string]string{"TTS_PROFILE": "de"},
+			"de", "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1", "vivian", "aiden"},
+		{"profile is trimmed and case-insensitive", map[string]string{"TTS_PROFILE": " RU "},
+			"ru", "http://qwen3-tts-ru.qwen3-tts-ru.svc.cluster.local:8000/v1", "albus865", "ref:ruls-2826"},
+		{"explicit server and voices win over the profile's", map[string]string{
+			"TTS_PROFILE": "ru", "TTS_BASE_URL": "https://tts-ru.i.siriusfrk.me/v1", "PODCAST_VOICES": "ref:ruls-2826, albus865"},
+			"ru", "https://tts-ru.i.siriusfrk.me/v1", "ref:ruls-2826", "albus865"},
+		{"the URL does not pick the profile", map[string]string{"TTS_BASE_URL": "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1"},
+			"ru", "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1", "albus865", "ref:ruls-2826"},
+		{"server voices work on either profile", map[string]string{"TTS_PROFILE": "de", "PODCAST_VOICES": "serena,ryan"},
+			"de", "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1", "serena", "ryan"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnv(t, with(serviceSecrets, tc.env))
+			c, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			expect(t, c.TTSProfile, tc.profile)
+			expect(t, c.TTSBaseURL, tc.url)
+			expect(t, c.PodcastVoices, [2]string{tc.v0, tc.v1})
+		})
+	}
+}
+
 // podcastSettings is the podcast part of Config in a form that compares with ==.
 type podcastSettings struct {
-	Enabled                                         bool
-	TTSBaseURL, TTSLanguage, WhisperURL, WhisperMod string
-	Dir                                             string
-	Voices, Hosts                                   [2]string
-	Show                                            string
-	Lookback                                        time.Duration
-	Effort                                          string
+	Enabled                                                     bool
+	TTSProfile, TTSBaseURL, TTSLanguage, WhisperURL, WhisperMod string
+	Dir                                                         string
+	Voices, Hosts                                               [2]string
+	Show                                                        string
+	Lookback                                                    time.Duration
+	Effort                                                      string
 }
 
 func podcastPart(c *Config) podcastSettings {
 	return podcastSettings{
-		c.PodcastEnabled, c.TTSBaseURL, c.TTSLanguage, c.WhisperBaseURL, c.WhisperModel,
+		c.PodcastEnabled, c.TTSProfile, c.TTSBaseURL, c.TTSLanguage, c.WhisperBaseURL, c.WhisperModel,
 		c.PodcastDir, c.PodcastVoices, c.PodcastHosts, c.PodcastShowName, c.PodcastLookback,
 		c.PodcastReasoningEffort,
 	}
@@ -104,13 +141,13 @@ func TestPodcastParsing(t *testing.T) {
 		{
 			name: "all overridden",
 			env: map[string]string{
-				"PODCAST_ENABLED": "true", "TTS_BASE_URL": "https://tts.example/v1", "TTS_LANGUAGE": "English",
+				"PODCAST_ENABLED": "true", "TTS_PROFILE": "de", "TTS_BASE_URL": "https://tts.example/v1", "TTS_LANGUAGE": "English",
 				"WHISPER_BASE_URL": "https://whisper.example/v1", "WHISPER_MODEL": "m",
 				"PODCAST_DIR": "/tmp/p", "PODCAST_VOICES": " sohee , ryan ", "PODCAST_HOSTS": "Анна, Борис",
 				"PODCAST_SHOW_NAME": "Шоу", "PODCAST_LOOKBACK": "36h", "PODCAST_REASONING_EFFORT": "low",
 			},
 			check: func(t *testing.T, c *Config) {
-				want := podcastSettings{true, "https://tts.example/v1", "English", "https://whisper.example/v1", "m",
+				want := podcastSettings{true, "de", "https://tts.example/v1", "English", "https://whisper.example/v1", "m",
 					"/tmp/p", [2]string{"sohee", "ryan"}, [2]string{"Анна", "Борис"}, "Шоу", 36 * time.Hour, "low"}
 				if got := podcastPart(c); got != want {
 					t.Errorf("got %+v\nwant %+v", got, want)
@@ -194,6 +231,14 @@ func TestPodcastParsingErrors(t *testing.T) {
 		{map[string]string{"PODCAST_LOOKBACK": "0s"}, "PODCAST_LOOKBACK"},
 		{map[string]string{"PODCAST_LOOKBACK": "-1h"}, "PODCAST_LOOKBACK"},
 		{map[string]string{"PODCAST_ENABLED": "yes please"}, "PODCAST_ENABLED"},
+		{map[string]string{"TTS_PROFILE": "fr"}, "TTS_PROFILE"},
+		{map[string]string{"TTS_PROFILE": "russian"}, "TTS_PROFILE"},
+		// A reference must be embedded in the binary: caught at startup, not
+		// as an error on every chunk of the first episode.
+		{map[string]string{"PODCAST_VOICES": "albus865,ref:ruls-4372"}, "ruls-2826"},
+		{map[string]string{"PODCAST_VOICES": "albus865,ref:"}, "PODCAST_VOICES"},
+		// The German CustomVoice model has only its built-in speakers.
+		{map[string]string{"TTS_PROFILE": "de", "PODCAST_VOICES": "vivian,ref:ruls-2826"}, "PODCAST_VOICES"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.wantErr+"="+firstValue(tc.env), func(t *testing.T) {
@@ -207,25 +252,31 @@ func TestPodcastParsingErrors(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("LoadForTools error = %v, want one mentioning %s", err, tc.wantErr)
 			}
+			_, err = LoadForRender()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("LoadForRender error = %v, want one mentioning %s", err, tc.wantErr)
+			}
 		})
 	}
 }
 
-// Load keeps its exact requirements; LoadForTools needs only the model key.
+// Load keeps its exact requirements; LoadForTools needs only the model key,
+// LoadForRender none.
 func TestLoadRequirements(t *testing.T) {
 	cases := []struct {
-		name     string
-		env      map[string]string
-		loadErr  string // "" = success
-		toolsErr string
+		name      string
+		env       map[string]string
+		loadErr   string // "" = success
+		toolsErr  string
+		renderErr string
 	}{
-		{"all secrets", serviceSecrets, "", ""},
-		{"nothing set", nil, "TAVILY_API_KEY is required", "NEBIUS_API_KEY is required"},
-		{"only nebius", map[string]string{"NEBIUS_API_KEY": "neb"}, "TAVILY_API_KEY is required", ""},
-		{"no telegram token", with(serviceSecrets, map[string]string{"TELEGRAM_TOKEN": ""}), "TELEGRAM_TOKEN is required", ""},
-		{"no chat id", with(serviceSecrets, map[string]string{"TELEGRAM_CHAT_ID": ""}), "TELEGRAM_CHAT_ID is required", ""},
-		{"no nebius", with(serviceSecrets, map[string]string{"NEBIUS_API_KEY": ""}), "NEBIUS_API_KEY is required", "NEBIUS_API_KEY is required"},
-		{"parse errors come before missing secrets", map[string]string{"TOP_N": "x"}, "invalid TOP_N", "invalid TOP_N"},
+		{"all secrets", serviceSecrets, "", "", ""},
+		{"nothing set", nil, "TAVILY_API_KEY is required", "NEBIUS_API_KEY is required", ""},
+		{"only nebius", map[string]string{"NEBIUS_API_KEY": "neb"}, "TAVILY_API_KEY is required", "", ""},
+		{"no telegram token", with(serviceSecrets, map[string]string{"TELEGRAM_TOKEN": ""}), "TELEGRAM_TOKEN is required", "", ""},
+		{"no chat id", with(serviceSecrets, map[string]string{"TELEGRAM_CHAT_ID": ""}), "TELEGRAM_CHAT_ID is required", "", ""},
+		{"no nebius", with(serviceSecrets, map[string]string{"NEBIUS_API_KEY": ""}), "NEBIUS_API_KEY is required", "NEBIUS_API_KEY is required", ""},
+		{"parse errors come before missing secrets", map[string]string{"TOP_N": "x"}, "invalid TOP_N", "invalid TOP_N", "invalid TOP_N"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -234,7 +285,7 @@ func TestLoadRequirements(t *testing.T) {
 				name    string
 				load    func() (*Config, error)
 				wantErr string
-			}{{"Load", Load, tc.loadErr}, {"LoadForTools", LoadForTools, tc.toolsErr}} {
+			}{{"Load", Load, tc.loadErr}, {"LoadForTools", LoadForTools, tc.toolsErr}, {"LoadForRender", LoadForRender, tc.renderErr}} {
 				cfg, err := run.load()
 				switch {
 				case run.wantErr == "" && err != nil:

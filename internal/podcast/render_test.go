@@ -20,8 +20,10 @@ import (
 
 // renderTake scripts one fake TTS answer.
 type renderTake struct {
-	kind      string // "" ok | slow | fast | stall | silent | truncated | runaway | err | apierr | unavailable
-	heard     string // what the fake whisper hears; "" = the input text, "-" = nothing
+	kind      string  // "" ok | slow | fast | stall | silent | truncated | runaway | err | apierr | unavailable | cut | cutctx
+	rate      float64 // with kind "": speak at this many runes/s instead of 15
+	heard     string  // what the fake whisper hears; "" = the input text, "-" = nothing
+	hz        float64 // the tone's pitch; 0 = the voice's own (renderVoiceHz)
 	lateStart float64
 	earlyEnd  float64
 }
@@ -33,8 +35,8 @@ type renderClip struct {
 
 // renderFakeTTS synthesizes a square-wave "voice" whose length follows the
 // text (15 runes/s) inside 400 ms of digital silence on each side, the shape
-// of a real raw chunk. Each call gets its own amplitude so the fake whisper
-// can tell which text it is hearing.
+// of a real raw chunk, at the voice's pitch. Each call gets its own amplitude
+// so the fake whisper can tell which text it is hearing.
 type renderFakeTTS struct {
 	mu          sync.Mutex
 	takes       map[string][]renderTake // per text; the last one repeats; none = ok
@@ -50,7 +52,7 @@ func newRenderFakeTTS() *renderFakeTTS {
 	return &renderFakeTTS{takes: map[string][]renderTake{}, calls: map[string]int{}, clips: map[int16]renderClip{}, nextAmp: 3000}
 }
 
-func (f *renderFakeTTS) Speak(ctx context.Context, text, voice string) (tts.Speech, error) {
+func (f *renderFakeTTS) SpeakAs(ctx context.Context, text string, voice tts.Voice) (tts.Speech, error) {
 	f.mu.Lock()
 	f.inflight++
 	f.maxInflight = max(f.maxInflight, f.inflight)
@@ -87,23 +89,35 @@ func (f *renderFakeTTS) Speak(ctx context.Context, text, voice string) (tts.Spee
 		return tts.Speech{}, &tts.APIError{StatusCode: 400, Message: "unknown voice"}
 	case "unavailable":
 		return tts.Speech{}, fmt.Errorf("tts request: %w: connection refused", tts.ErrUnavailable)
+	case "cut": // the Russian server's 500: max_new_tokens ran out
+		n := tts.MaxNewTokens(text)
+		return tts.Speech{}, &tts.TruncatedError{Generated: n, Budget: n}
+	case "cutctx": // the same, the context ran out first
+		return tts.Speech{}, &tts.TruncatedError{Generated: 1934, Budget: 4096}
 	}
 
 	runes := utf8.RuneCountInString(text)
 	speechMs := renderSpeechMs(runes)
+	hz := t.hz
+	if hz == 0 {
+		hz = renderVoiceHz(voice)
+	}
 	var body []int16
 	switch t.kind {
 	case "slow": // 8 runes/s: drawn out, yet under the runaway token line
-		body = renderTone(amp, round10(runes*1000/8))
+		body = renderTone(amp, round10(runes*1000/8), hz)
 	case "fast":
-		body = renderTone(amp, round10(runes*1000/30))
+		body = renderTone(amp, round10(runes*1000/30), hz)
 	case "stall":
 		half := round10(speechMs / 2)
-		body = append(append(renderTone(amp, half), make([]int16, 24*2500)...), renderTone(amp, half)...)
+		body = append(append(renderTone(amp, half, hz), make([]int16, 24*2500)...), renderTone(amp, half, hz)...)
 	case "silent":
 		body = make([]int16, 24*1200)
 	default:
-		body = renderTone(amp, speechMs)
+		if t.rate > 0 {
+			speechMs = round10(int(float64(runes) * 1000 / t.rate))
+		}
+		body = renderTone(amp, speechMs, hz)
 	}
 	pcm := append(append(make([]int16, 24*400), body...), make([]int16, 24*400)...)
 
@@ -188,18 +202,28 @@ func renderSpeechMs(runes int) int { return round10(runes * 1000 / 15) }
 
 func round10(ms int) int { return (ms + 5) / 10 * 10 }
 
-// renderTone is a square wave (never zero, so the tone and the digital
-// silence around it are told apart sample-exactly).
-func renderTone(amp int16, ms int) []int16 {
+// renderTone is a square wave of hz (never zero, so the tone and the
+// digital silence around it are told apart sample-exactly).
+func renderTone(amp int16, ms int, hz float64) []int16 {
 	out := make([]int16, 24*ms)
 	for i := range out {
-		if i%48 < 24 {
+		if _, phase := math.Modf(float64(i) * hz / tts.SampleRate); phase < 0.5 {
 			out[i] = amp
 		} else {
 			out[i] = -amp
 		}
 	}
 	return out
+}
+
+// renderVoiceHz is the fake's pitch for a voice: a male one (aiden, the
+// cloned ruls-2826) at 140 Hz, any other at 250 Hz, each inside its band of
+// the Russian profile.
+func renderVoiceHz(v tts.Voice) float64 {
+	if v.Name == "aiden" || strings.HasPrefix(v.Name, "ref:") {
+		return 140
+	}
+	return 250
 }
 
 // renderRuns returns the lengths (ms) of the non-zero runs of pcm and of the
@@ -230,7 +254,7 @@ func renderRuns(pcm []int16) (tones, gaps []int, lead, tail int) {
 	return tones, gaps, lead / 24, tail / 24
 }
 
-var renderShow = Show{Name: "Шоу", Hosts: [2]Host{{Name: "Марина", Voice: "vivian"}, {Name: "Олег", Voice: "aiden"}}}
+var renderShow = Show{Name: "Шоу", Hosts: [2]Host{{Name: "Марина", Voice: tts.ServerVoice("vivian")}, {Name: "Олег", Voice: tts.ServerVoice("aiden")}}}
 
 func renderLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
@@ -272,24 +296,39 @@ func TestRenderRejectsBadTakesAndRetries(t *testing.T) {
 		name   string
 		take   renderTake
 		reason string
+		qa     QAProfile // zero = the default, the Russian model's
 	}{
 		// At the token limit a take is always also over the runaway line.
-		{"truncated", renderTake{kind: "truncated"}, reasonTruncated},
-		{"runaway", renderTake{kind: "runaway"}, reasonRunaway},
-		{"no speech", renderTake{kind: "silent"}, reasonNoSpeech},
-		{"drawn out", renderTake{kind: "slow"}, reasonSlow},
-		{"too fast", renderTake{kind: "fast"}, reasonFast},
-		{"stall", renderTake{kind: "stall"}, reasonStall},
-		{"not heard", renderTake{heard: "совсем другие слова здесь"}, reasonRecall},
-		{"hum before speech", renderTake{lateStart: 1.5}, reasonLateStart},
-		{"moan after speech", renderTake{earlyEnd: 2.0}, reasonEarlyEnd},
-		{"malformed answer", renderTake{kind: "err"}, reasonError},
+		{name: "truncated", take: renderTake{kind: "truncated"}, reason: reasonTruncated},
+		{name: "runaway", take: renderTake{kind: "runaway"}, reason: reasonRunaway},
+		{name: "no speech", take: renderTake{kind: "silent"}, reason: reasonNoSpeech},
+		// 8 runes/s stays under the German model's runaway line; the Russian
+		// one's is tighter (0.85–1.30 tokens per rune measured), so the same
+		// take is a runaway there.
+		{name: "drawn out", take: renderTake{kind: "slow"}, reason: reasonSlow, qa: qaGerman},
+		{name: "drawn out is a runaway on the Russian model", take: renderTake{kind: "slow"}, reason: reasonRunaway},
+		{name: "too fast", take: renderTake{kind: "fast"}, reason: reasonFast},
+		{name: "stall", take: renderTake{kind: "stall"}, reason: reasonStall},
+		{name: "not heard", take: renderTake{heard: "совсем другие слова здесь"}, reason: reasonRecall, qa: qaGerman},
+		// 7 of 9 content words heard is enough recall, but the last two are
+		// missing: the model stopped early.
+		{name: "lost its end", take: renderTake{heard: "Сегодня мы разбираем новую версию компилятора и её влияние на скорость"}, reason: reasonTail},
+		{name: "hum before speech", take: renderTake{lateStart: 1.5}, reason: reasonLateStart},
+		{name: "moan after speech", take: renderTake{earlyEnd: 2.0}, reason: reasonEarlyEnd},
+		{name: "malformed answer", take: renderTake{kind: "err"}, reason: reasonError},
+		// The Russian server's out-of-tokens 500 at max_new_tokens: another
+		// take may end in time.
+		{name: "cut off at max_new_tokens", take: renderTake{kind: "cut"}, reason: reasonTruncated},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newRenderFakeTTS()
 			fake.takes[speechText(renderSentence)] = []renderTake{tc.take, {}}
-			r := NewRenderer(fake, renderShow, renderLogger(), WithTranscriber(&renderFakeSTT{tts: fake}))
+			opts := []RendererOption{WithTranscriber(&renderFakeSTT{tts: fake})}
+			if tc.qa.name != "" {
+				opts = append(opts, WithQAProfile(tc.qa))
+			}
+			r := NewRenderer(fake, renderShow, renderLogger(), opts...)
 
 			pcm, rate, st, err := r.RenderWithStats(context.Background(), oneTurn(renderSentence))
 			if err != nil {
@@ -301,7 +340,7 @@ func TestRenderRejectsBadTakesAndRetries(t *testing.T) {
 			if st.Requests != 2 || st.Retries != 1 || st.Rejected[tc.reason] != 1 {
 				t.Errorf("requests %d, retries %d, rejected %v; want 2, 1, {%s:1}", st.Requests, st.Retries, st.Rejected, tc.reason)
 			}
-			if want := 1 + btoi(tc.reason == reasonTruncated); len(st.Rejected) != want {
+			if want := 1 + btoi(tc.take.kind == "truncated"); len(st.Rejected) != want {
 				t.Errorf("rejected %v: a take should fail only the %s check", st.Rejected, tc.reason)
 			}
 			if st.DroppedChunks != 0 || st.LeastBad != 0 || st.Resplit != 0 {
@@ -459,10 +498,22 @@ func TestRenderResplitFallsBackToTheWholeTake(t *testing.T) {
 		{
 			name: "without QA any complete whole take beats losing a sentence",
 			takes: map[string][]renderTake{
-				text:     {{kind: "slow"}},
+				text:     {{kind: "fast"}},
 				sents[1]: {{kind: "runaway"}},
 			},
-			whole: true, wholeMs: round10(utf8.RuneCountInString(text) * 1000 / 8), leastBad: 1,
+			whole: true, wholeMs: round10(utf8.RuneCountInString(text) * 1000 / 30), leastBad: 1,
+		},
+		{
+			// Its recall (7 of 10 content words) is no worse than the share
+			// of the text the pieces saved (90 of 129 runes), but its last
+			// sentence is missing: keeping it would lose that sentence
+			// without a trace in the stats.
+			name: "a whole take that lost its end is not kept",
+			takes: map[string][]renderTake{
+				text:     {{heard: "Первое предложение про компилятор и сборку. Второе предложение про тесты и скорость. Третье предложение про"}},
+				sents[1]: {{kind: "runaway"}},
+			},
+			qa: true,
 		},
 		{
 			// Half the content words heard is acceptable on its own, but the
@@ -557,6 +608,7 @@ func TestRenderLeastBadTake(t *testing.T) {
 		leastBad int
 		dropped  int
 		speechMs int // expected kept tone(s) total; 0 = dropped
+		tones    int // expected kept tones (a stalled take has two); 0 = not checked
 	}{
 		{
 			name:  "intelligible takes: the shortest failing one is kept",
@@ -566,9 +618,21 @@ func TestRenderLeastBadTake(t *testing.T) {
 		},
 		{
 			name:  "better recall wins over length",
-			takes: []renderTake{{heard: "сегодня мы разбираем новую версию компилятора и её влияние"}, {kind: "slow"}, {heard: "сегодня мы"}},
+			takes: []renderTake{{heard: "сегодня мы разбираем новую версию компилятора и её влияние"}, {kind: "stall"}, {heard: "сегодня мы"}},
 			qa:    true, leastBad: 1,
-			speechMs: round10(utf8.RuneCountInString(speechText(renderSentence)) * 1000 / 8),
+			speechMs: 2 * round10(renderSpeechMs(utf8.RuneCountInString(speechText(renderSentence)))/2),
+		},
+		{
+			// The first take was heard better (7 of 9 content words against
+			// 5), but its end is missing.
+			name: "a take that kept its end wins over better recall",
+			takes: []renderTake{
+				{heard: "Сегодня мы разбираем новую версию компилятора и её влияние на скорость"},
+				{kind: "stall", heard: "сегодня разбираем скорость сборки проектов"},
+				{heard: "сегодня мы"},
+			},
+			qa: true, leastBad: 1, tones: 2,
+			speechMs: 2 * round10(renderSpeechMs(utf8.RuneCountInString(speechText(renderSentence)))/2),
 		},
 		{
 			name:  "unintelligible takes are dropped",
@@ -583,9 +647,9 @@ func TestRenderLeastBadTake(t *testing.T) {
 		},
 		{
 			name:     "without QA a complete take is kept",
-			takes:    []renderTake{{kind: "truncated"}, {kind: "runaway"}, {kind: "slow"}},
+			takes:    []renderTake{{kind: "truncated"}, {kind: "runaway"}, {kind: "stall"}},
 			leastBad: 1,
-			speechMs: round10(utf8.RuneCountInString(speechText(renderSentence)) * 1000 / 8),
+			speechMs: 2 * round10(renderSpeechMs(utf8.RuneCountInString(speechText(renderSentence)))/2),
 		},
 		{
 			name:    "without QA truncated and runaway takes are never kept",
@@ -630,6 +694,9 @@ func TestRenderLeastBadTake(t *testing.T) {
 			}
 			if kept != tc.speechMs {
 				t.Errorf("kept %d ms of speech, want %d (tones %v)", kept, tc.speechMs, tones[lastTurns:])
+			}
+			if tc.tones > 0 && len(tones)-lastTurns != tc.tones {
+				t.Errorf("kept tones %v, want %d", tones[lastTurns:], tc.tones)
 			}
 		})
 	}
@@ -970,16 +1037,9 @@ func TestContentRecall(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := contentRecall(tc.text, tc.said); math.Abs(got-tc.want) > 1e-9 {
-				t.Errorf("recall = %.3f, want %.3f (words %q)", got, tc.want, contentWords(tc.text))
+			if got := hear(tc.text, tc.said, false).recall(); math.Abs(got-tc.want) > 1e-9 {
+				t.Errorf("recall = %.3f, want %.3f (words %q)", got, tc.want, contentWords(tc.text, false))
 			}
 		})
 	}
-}
-
-func btoi(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }

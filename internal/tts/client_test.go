@@ -2,19 +2,25 @@ package tts
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"hackernews-summarizator/internal/audio"
 )
 
 func quietLogger() *slog.Logger {
@@ -118,28 +124,24 @@ func TestMaxNewTokens(t *testing.T) {
 	}
 }
 
-func TestSpeechFlags(t *testing.T) {
+func TestSpeechTruncated(t *testing.T) {
 	cases := []struct {
 		name      string
 		sp        Speech
-		runes     int
 		truncated bool
-		runaway   bool
 	}{
-		{name: "normal", sp: Speech{OutputTokens: 126, TotalTokens: 168, MaxNewTokens: 326}, runes: 116},
-		{name: "hit the limit", sp: Speech{OutputTokens: 326, TotalTokens: 368, MaxNewTokens: 326}, runes: 116, truncated: true, runaway: true},
-		{name: "context exhausted", sp: Speech{OutputTokens: 1990, TotalTokens: 2040, MaxNewTokens: 2000}, runes: 1200, truncated: true},
-		{name: "runaway boundary not flagged", sp: Speech{OutputTokens: 210, MaxNewTokens: 400}, runes: 100},
-		{name: "runaway", sp: Speech{OutputTokens: 211, MaxNewTokens: 400}, runes: 100, runaway: true},
-		{name: "drawled interjection", sp: Speech{OutputTokens: 55, MaxNewTokens: 108}, runes: 4, runaway: true},
+		{name: "normal", sp: Speech{OutputTokens: 126, TotalTokens: 168, MaxNewTokens: 326}},
+		{name: "hit the limit", sp: Speech{OutputTokens: 326, TotalTokens: 368, MaxNewTokens: 326}, truncated: true},
+		{name: "context exhausted", sp: Speech{OutputTokens: 1990, TotalTokens: 2040, MaxNewTokens: 2000}, truncated: true},
+		// The Russian sidecar sends no token headers: the total is unknown
+		// and only the output count can tell.
+		{name: "no headers, normal", sp: Speech{OutputTokens: 1990, MaxNewTokens: 2000, Inferred: true}},
+		{name: "no headers, hit the limit", sp: Speech{OutputTokens: 2000, MaxNewTokens: 2000, Inferred: true}, truncated: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.sp.Truncated(); got != tc.truncated {
 				t.Errorf("Truncated() = %v, want %v", got, tc.truncated)
-			}
-			if got := tc.sp.Runaway(tc.runes); got != tc.runaway {
-				t.Errorf("Runaway(%d) = %v, want %v", tc.runes, got, tc.runaway)
 			}
 		})
 	}
@@ -199,6 +201,11 @@ func TestSpeakInvalidAudio(t *testing.T) {
 			wantErr: "engine dead",
 		},
 		{
+			name:    "no header, body cut mid-token",
+			handler: sidecarHandler(make([]byte, 3*bytesPerToken+2)),
+			wantErr: "not a whole number of tokens",
+		},
+		{
 			name: "garbage token header",
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("X-VLLM-OMNI-OUTPUT-TOKENS", "lots")
@@ -232,20 +239,209 @@ func TestSpeakInvalidAudio(t *testing.T) {
 	}
 }
 
-// Without the token header the exact length rule still recovers the count, so
-// truncation stays detectable.
-func TestSpeakInfersTokensWithoutHeader(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(pcmBody(77))
-	}))
-	defer srv.Close()
+// sidecarHandler answers like the Russian server behind tts-ru-prep: raw pcm
+// with only the content headers — no token counts.
+func sidecarHandler(body []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.Write(body)
+	}
+}
 
-	sp, err := testClient(srv.URL).Speak(context.Background(), "Текст.", "aiden")
+// Without the token headers the exact length rule still recovers the count,
+// so truncation stays detectable; the total is unknown.
+func TestSpeakInfersTokensWithoutHeader(t *testing.T) {
+	text := "Текст."
+	cases := []struct {
+		name      string
+		outTok    int
+		truncated bool
+	}{
+		{"normal", 77, false},
+		{"at max_new_tokens", MaxNewTokens(text), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(sidecarHandler(pcmBody(tc.outTok)))
+			defer srv.Close()
+
+			sp, err := testClient(srv.URL).Speak(context.Background(), text, "albus865")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sp.OutputTokens != tc.outTok || sp.TotalTokens != 0 || !sp.Inferred {
+				t.Errorf("out=%d total=%d inferred=%v, want %d, 0 (unknown), true", sp.OutputTokens, sp.TotalTokens, sp.Inferred, tc.outTok)
+			}
+			if len(sp.PCM) != (tc.outTok-1)*1920 {
+				t.Errorf("%d samples, want %d", len(sp.PCM), (tc.outTok-1)*1920)
+			}
+			if sp.Truncated() != tc.truncated {
+				t.Errorf("Truncated() = %v, want %v", sp.Truncated(), tc.truncated)
+			}
+		})
+	}
+}
+
+// With the header present the body must match it exactly, as before.
+func TestSpeakHeaderStaysStrict(t *testing.T) {
+	srv := httptest.NewServer(speechHandler(30, 60))
+	defer srv.Close()
+	sp, err := testClient(srv.URL).Speak(context.Background(), "Текст.", "vivian")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sp.OutputTokens != 77 || sp.TotalTokens != 0 {
-		t.Errorf("out=%d total=%d, want 77 and 0", sp.OutputTokens, sp.TotalTokens)
+	if sp.Inferred || sp.OutputTokens != 30 || sp.TotalTokens != 60 {
+		t.Errorf("out=%d total=%d inferred=%v, want 30, 60, false", sp.OutputTokens, sp.TotalTokens, sp.Inferred)
+	}
+}
+
+// testWAV is a 24 kHz mono 16-bit WAV of the given length.
+func testWAV(d time.Duration) []byte {
+	pcm := make([]int16, int(d.Seconds()*SampleRate))
+	for i := range pcm {
+		pcm[i] = int16(i%200 - 100)
+	}
+	return audio.EncodeWAV(pcm, SampleRate)
+}
+
+func TestSpeakAsReference(t *testing.T) {
+	wav := testWAV(8 * time.Second)
+	ref, err := NewReference(wav, "  Но кто ж она, твоя прекрасная подруга?\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Text() != "Но кто ж она, твоя прекрасная подруга?" || ref.Duration() != 8*time.Second {
+		t.Errorf("reference text %q, duration %v", ref.Text(), ref.Duration())
+	}
+
+	var bodies []map[string]any
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		mu.Lock()
+		bodies = append(bodies, got)
+		mu.Unlock()
+		sidecarHandler(pcmBody(40))(w, r)
+	}))
+	defer srv.Close()
+
+	c := testClient(srv.URL)
+	// The label never reaches the server: a name next to ref_audio would
+	// select a different voice or be refused.
+	voice := Voice{Name: "ref:ruls-2826", Ref: ref}
+	text := "Олег на месте."
+	for range 2 {
+		sp, err := c.SpeakAs(context.Background(), text, voice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sp.OutputTokens != 40 || !sp.Inferred {
+			t.Errorf("out=%d inferred=%v", sp.OutputTokens, sp.Inferred)
+		}
+	}
+
+	wantURL := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(wav)
+	want := map[string]any{
+		"input":           text,
+		"ref_audio":       wantURL,
+		"ref_text":        "Но кто ж она, твоя прекрасная подруга?",
+		"language":        "Russian",
+		"response_format": "pcm",
+		"max_new_tokens":  float64(MaxNewTokens(text)),
+	}
+	for i, got := range bodies {
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("request %d: %s = %.80v, want %.80v", i, k, got[k], v)
+			}
+		}
+		if len(got) != len(want) {
+			t.Errorf("request %d has extra fields (voice must not travel with ref_audio): %v", i, slices.Sorted(maps.Keys(got)))
+		}
+	}
+	// The server caches the decoded reference by the exact data URL string.
+	if len(bodies) != 2 || bodies[0]["ref_audio"] != bodies[1]["ref_audio"] || ref.DataURL() != wantURL {
+		t.Error("the reference must be sent as the identical data URL every time")
+	}
+}
+
+func TestNewReferenceRejects(t *testing.T) {
+	cases := []struct {
+		name    string
+		wav     []byte
+		text    string
+		wantErr string
+	}{
+		{"not a wav", []byte("ID3 an mp3 really"), "текст", "RIFF"},
+		{"no transcript", testWAV(5 * time.Second), "  \n", "empty transcript"},
+		{"too short", testWAV(500 * time.Millisecond), "текст", "want 1s–30s"},
+		{"too long", testWAV(31 * time.Second), "текст", "want 1s–30s"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewReference(tc.wav, tc.text)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("err = %v, want one mentioning %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestVoiceString(t *testing.T) {
+	ref, err := NewReference(testWAV(2*time.Second), "текст")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := Voice{Name: "ref:x", Ref: ref}
+	if s := fmt.Sprint(v); s != "ref:x" {
+		t.Errorf("a reference voice prints as %.80q: the data URL would flood every log line", s)
+	}
+	if s := fmt.Sprint(ServerVoice("albus865")); s != "albus865" {
+		t.Errorf("server voice prints as %q", s)
+	}
+}
+
+// The Russian server reports a generation that ran out of tokens as a 500
+// with no audio. That is this take's failure, not an outage: no retry, no
+// ErrUnavailable, and the counts tell the context from max_new_tokens.
+func TestSpeakTruncatedError(t *testing.T) {
+	cases := []struct {
+		name        string
+		gen, budget int
+		contextFull bool
+	}{
+		{"max_new_tokens", 120, 120, false},
+		{"context", 1934, 4096, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprintf(w, `{"error": {"message": "Qwen3-TTS Base did not emit codec EOS before its token budget (%d/%d codec tokens); the generated audio is incomplete.", "type": "server_error", "param": null, "code": 500}}`, tc.gen, tc.budget)
+			}))
+			defer srv.Close()
+
+			_, err := testClient(srv.URL).Speak(context.Background(), "Текст.", "albus865")
+			var te *TruncatedError
+			if !errors.As(err, &te) {
+				t.Fatalf("err = %v, want *TruncatedError", err)
+			}
+			if te.Generated != tc.gen || te.Budget != tc.budget || te.ContextFull() != tc.contextFull {
+				t.Errorf("truncated %d/%d context=%v, want %d/%d %v", te.Generated, te.Budget, te.ContextFull(), tc.gen, tc.budget, tc.contextFull)
+			}
+			if errors.Is(err, ErrUnavailable) {
+				t.Error("running out of tokens is not an outage")
+			}
+			if n := calls.Load(); n != 1 {
+				t.Errorf("%d requests, want 1 (not retried by the client)", n)
+			}
+		})
 	}
 }
 
@@ -394,6 +590,9 @@ func TestSpeakRejectsBadInputLocally(t *testing.T) {
 	}
 	if _, err := c.Speak(context.Background(), "Текст.", ""); err == nil {
 		t.Error("no voice: want an error")
+	}
+	if _, err := c.SpeakAs(context.Background(), "Текст.", Voice{}); err == nil {
+		t.Error("zero voice: want an error")
 	}
 	if calls.Load() != 0 {
 		t.Error("invalid input must not reach the server")

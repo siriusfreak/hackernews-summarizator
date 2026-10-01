@@ -23,18 +23,19 @@ import (
 //
 //	PODCAST_LIVE=1 go test -run TestLiveMediaChain -v ./internal/tts/
 //
-// PODCAST_LIVE_TTS_URL / PODCAST_LIVE_WHISPER_URL override the LAN endpoints;
-// PODCAST_LIVE_OUT keeps the MP3 in that directory for listening.
+// It speaks with the Russian model's preset voice by default.
+// PODCAST_LIVE_TTS_URL / PODCAST_LIVE_WHISPER_URL override the LAN endpoints
+// and PODCAST_LIVE_VOICE the voice (vivian for the German model at
+// https://tts.i.siriusfrk.me/v1); PODCAST_LIVE_OUT keeps the MP3 in that
+// directory for listening.
 func TestLiveMediaChain(t *testing.T) {
 	if os.Getenv("PODCAST_LIVE") != "1" {
 		t.Skip("live TTS/whisper test; set PODCAST_LIVE=1")
 	}
-	ttsURL := envOr("PODCAST_LIVE_TTS_URL", "https://tts.i.siriusfrk.me/v1")
+	ttsURL := envOr("PODCAST_LIVE_TTS_URL", "https://tts-ru.i.siriusfrk.me/v1")
 	whisperURL := envOr("PODCAST_LIVE_WHISPER_URL", "https://whisper.i.siriusfrk.me/v1")
-	const (
-		voice = "vivian"
-		text  = "Сегодня в выпуске мы поговорим о новой версии языка Го и о том, почему разработчики так ждали этот релиз."
-	)
+	voice := envOr("PODCAST_LIVE_VOICE", "albus865")
+	const text = "Сегодня в выпуске мы поговорим о новой версии языка Го и о том, почему разработчики так ждали этот релиз."
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
@@ -53,10 +54,11 @@ func TestLiveMediaChain(t *testing.T) {
 		t.Fatalf("speak: %v", err)
 	}
 	runes := utf8.RuneCountInString(text)
-	t.Logf("tts: %d runes, out_tokens=%d total_tokens=%d max_new_tokens=%d, raw %v, latency %v, truncated=%v runaway=%v",
-		runes, sp.OutputTokens, sp.TotalTokens, sp.MaxNewTokens, sp.Duration(),
-		time.Since(start).Round(time.Millisecond), sp.Truncated(), sp.Runaway(runes))
-	if sp.Truncated() || sp.Runaway(runes) {
+	t.Logf("tts: %d runes, out_tokens=%d (inferred %v) total_tokens=%d max_new_tokens=%d, raw %v, latency %v, truncated=%v",
+		runes, sp.OutputTokens, sp.Inferred, sp.TotalTokens, sp.MaxNewTokens, sp.Duration(),
+		time.Since(start).Round(time.Millisecond), sp.Truncated())
+	// Both models' runaway bounds are at least 25 + 1.3·runes.
+	if sp.Truncated() || float64(sp.OutputTokens) > 25+1.3*float64(runes) {
 		t.Errorf("a plain sentence came back truncated/runaway")
 	}
 	if want := (sp.OutputTokens - 1) * 1920; len(sp.PCM) != want {
@@ -72,7 +74,7 @@ func TestLiveMediaChain(t *testing.T) {
 	if len(trimmed) == 0 || len(trimmed) >= len(sp.PCM) {
 		t.Errorf("trim did not cut anything: %d → %d samples", len(sp.PCM), len(trimmed))
 	}
-	if gap > 2*time.Second || rate < 9 || rate > 22 {
+	if gap > 2*time.Second || rate < 9 || rate > 21 {
 		t.Errorf("renderer would reject this chunk: gap %v, rate %.1f", gap, rate)
 	}
 

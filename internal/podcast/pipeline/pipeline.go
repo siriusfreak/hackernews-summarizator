@@ -5,6 +5,7 @@
 package pipeline
 
 import (
+	"fmt"
 	"log/slog"
 
 	adkmodel "google.golang.org/adk/model"
@@ -12,6 +13,7 @@ import (
 	"hackernews-summarizator/internal/config"
 	"hackernews-summarizator/internal/model/openaicompat"
 	"hackernews-summarizator/internal/podcast"
+	"hackernews-summarizator/internal/podcast/voices"
 	"hackernews-summarizator/internal/stt"
 	"hackernews-summarizator/internal/tts"
 )
@@ -31,29 +33,41 @@ type Pipeline struct {
 
 // Build wires the pipeline. judge is the digest's fact-checking model, shared
 // as is: it keeps the global reasoning effort. The writer gets model instances
-// of its own (see WriterLLM).
-func Build(cfg *config.Config, judge adkmodel.LLM, logger *slog.Logger) *Pipeline {
-	show := ShowFrom(cfg)
+// of its own (see WriterLLM). The renderer checks takes by the TTS profile's
+// thresholds. It fails only on a configuration config.Load already refuses
+// (an unknown profile or reference voice).
+func Build(cfg *config.Config, judge adkmodel.LLM, logger *slog.Logger) (*Pipeline, error) {
+	show, err := ShowFrom(cfg)
+	if err != nil {
+		return nil, err
+	}
+	qa, err := podcast.QAProfileFor(cfg.TTSProfile)
+	if err != nil {
+		return nil, err
+	}
 	writer := podcast.NewWriter(WriterLLM(cfg, logger), judge, show, cfg.SummaryLanguage, logger,
 		podcast.WithLocation(cfg.DigestLocation))
 
-	var opts []podcast.RendererOption
+	opts := []podcast.RendererOption{podcast.WithQAProfile(qa)}
 	if cfg.WhisperBaseURL != "" {
 		opts = append(opts, podcast.WithTranscriber(stt.New(cfg.WhisperBaseURL, cfg.WhisperModel, whisperLanguage, logger)))
 	}
 	renderer := podcast.NewRenderer(tts.New(cfg.TTSBaseURL, cfg.TTSLanguage, logger), show, logger, opts...)
-	return &Pipeline{Show: show, Writer: writer, Renderer: renderer, WhisperQA: cfg.WhisperBaseURL != ""}
+	return &Pipeline{Show: show, Writer: writer, Renderer: renderer, WhisperQA: cfg.WhisperBaseURL != ""}, nil
 }
 
-// ShowFrom is the configured cast: host A (female voice) first.
-func ShowFrom(cfg *config.Config) podcast.Show {
-	return podcast.Show{
-		Name: cfg.PodcastShowName,
-		Hosts: [2]podcast.Host{
-			{Name: cfg.PodcastHosts[0], Voice: cfg.PodcastVoices[0]},
-			{Name: cfg.PodcastHosts[1], Voice: cfg.PodcastVoices[1]},
-		},
+// ShowFrom is the configured cast: host A (female voice) first, each with
+// its voice resolved (a server voice, or an embedded reference recording).
+func ShowFrom(cfg *config.Config) (podcast.Show, error) {
+	show := podcast.Show{Name: cfg.PodcastShowName}
+	for i := range show.Hosts {
+		v, err := voices.Parse(cfg.PodcastVoices[i])
+		if err != nil {
+			return podcast.Show{}, fmt.Errorf("podcast voice of %s: %w", cfg.PodcastHosts[i], err)
+		}
+		show.Hosts[i] = podcast.Host{Name: cfg.PodcastHosts[i], Voice: v}
 	}
+	return show, nil
 }
 
 // WriterLLM builds the script writer's model: the digest's model with the

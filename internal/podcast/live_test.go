@@ -12,6 +12,7 @@ import (
 
 	"hackernews-summarizator/internal/domain"
 	"hackernews-summarizator/internal/model/openaicompat"
+	"hackernews-summarizator/internal/tts"
 )
 
 // TestLiveWrite runs the whole script pipeline on the real 2026-09-29-2 article
@@ -84,7 +85,8 @@ func TestLiveGlossary(t *testing.T) {
 	}
 }
 
-var liveShow = Show{Name: "Дайджест Хакер Ньюс", Hosts: [2]Host{{"Марина", "vivian"}, {"Олег", "aiden"}}}
+// liveShow is for the writer, which only needs the names.
+var liveShow = Show{Name: "Дайджест Хакер Ньюс", Hosts: [2]Host{{"Марина", tts.ServerVoice("albus865")}, {"Олег", tts.ServerVoice("aiden")}}}
 
 func liveDigest(t *testing.T) domain.Digest {
 	return domain.Digest{

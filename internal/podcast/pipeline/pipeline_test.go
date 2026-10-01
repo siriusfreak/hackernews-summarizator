@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"google.golang.org/genai"
 
 	"hackernews-summarizator/internal/config"
+	"hackernews-summarizator/internal/podcast"
+	"hackernews-summarizator/internal/tts"
 )
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -31,6 +34,7 @@ func testConfig(baseURL string) *config.Config {
 		ModelMaxTokens:         1234,
 		SummaryLanguage:        "Russian",
 		DigestLocation:         time.UTC,
+		TTSProfile:             "de",
 		TTSBaseURL:             "http://tts.invalid/v1",
 		TTSLanguage:            "Russian",
 		WhisperBaseURL:         "http://whisper.invalid/v1",
@@ -134,16 +138,67 @@ func TestWriterLLMWithoutFallbackModel(t *testing.T) {
 
 func TestBuild(t *testing.T) {
 	cfg := testConfig("http://llm.invalid/v1")
-	p := Build(cfg, nil, quiet())
-	if p.Writer == nil || p.Renderer == nil || !p.WhisperQA {
+	p, err := Build(cfg, nil, quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Writer == nil || p.Renderer == nil || !p.WhisperQA || p.Renderer.QA().Name() != "de" {
 		t.Errorf("pipeline %+v", p)
 	}
-	if p.Show.Name != "Дайджест Хакер Ньюс" || p.Show.Hosts[0].Name != "Марина" || p.Show.Hosts[0].Voice != "vivian" ||
-		p.Show.Hosts[1].Name != "Олег" || p.Show.Hosts[1].Voice != "aiden" {
+	if p.Show.Name != "Дайджест Хакер Ньюс" || p.Show.Hosts[0].Name != "Марина" || p.Show.Hosts[0].Voice != tts.ServerVoice("vivian") ||
+		p.Show.Hosts[1].Name != "Олег" || p.Show.Hosts[1].Voice != tts.ServerVoice("aiden") {
 		t.Errorf("show %+v", p.Show)
 	}
 	cfg.WhisperBaseURL = ""
-	if Build(cfg, nil, quiet()).WhisperQA {
-		t.Error("whisper QA on without WHISPER_BASE_URL")
+	if p, err := Build(cfg, nil, quiet()); err != nil || p.WhisperQA {
+		t.Errorf("whisper QA on without WHISPER_BASE_URL (err %v)", err)
+	}
+}
+
+// The Russian model: its QA profile, the preset voice for host A and the
+// embedded reference for host B.
+func TestBuildRussian(t *testing.T) {
+	cfg := testConfig("http://llm.invalid/v1")
+	cfg.TTSProfile = "ru"
+	cfg.PodcastVoices = [2]string{"albus865", "ref:ruls-2826"}
+	p, err := Build(cfg, nil, quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Renderer.QA().Name() != podcast.ProfileRussian {
+		t.Errorf("QA profile %q", p.Renderer.QA().Name())
+	}
+	a, b := p.Show.Hosts[0].Voice, p.Show.Hosts[1].Voice
+	if a != tts.ServerVoice("albus865") || b.Ref == nil || b.Name != "ref:ruls-2826" || !strings.HasPrefix(b.Ref.Text(), "Но кто ж она") {
+		t.Errorf("voices %v (ref %v), %v (ref %v)", a, a.Ref != nil, b, b.Ref != nil)
+	}
+}
+
+// Every profile config accepts has QA thresholds.
+func TestBuildEveryConfigProfile(t *testing.T) {
+	for _, name := range []string{config.TTSProfileRussian, config.TTSProfileGerman} {
+		if _, err := podcast.QAProfileFor(name); err != nil {
+			t.Errorf("config profile %q: %v", name, err)
+		}
+	}
+}
+
+func TestBuildRejectsBadConfig(t *testing.T) {
+	cases := []struct {
+		name    string
+		edit    func(*config.Config)
+		wantErr string
+	}{
+		{"unknown reference", func(c *config.Config) { c.PodcastVoices[1] = "ref:nobody" }, "ruls-2826"},
+		{"unknown profile", func(c *config.Config) { c.TTSProfile = "fr" }, "fr"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig("http://llm.invalid/v1")
+			tc.edit(cfg)
+			if _, err := Build(cfg, nil, quiet()); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("err = %v, want one mentioning %q", err, tc.wantErr)
+			}
+		})
 	}
 }

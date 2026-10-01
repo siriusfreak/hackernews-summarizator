@@ -3,11 +3,13 @@ package podcast
 import (
 	"reflect"
 	"testing"
+
+	"hackernews-summarizator/internal/tts"
 )
 
 var scriptTestShow = Show{
 	Name:  "Дайджест Хакер Ньюс",
-	Hosts: [2]Host{{Name: "Марина", Voice: "vivian"}, {Name: "Олег", Voice: "aiden"}},
+	Hosts: [2]Host{{Name: "Марина", Voice: tts.ServerVoice("vivian")}, {Name: "Олег", Voice: tts.ServerVoice("aiden")}},
 }
 
 func TestScriptStringAndParseRoundTrip(t *testing.T) {

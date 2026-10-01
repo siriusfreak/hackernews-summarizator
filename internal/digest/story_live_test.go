@@ -120,7 +120,11 @@ func TestLiveStoryResearch(t *testing.T) {
 	}
 
 	// The podcast writer as the service builds it (pipeline.Build).
-	w := podcast.NewWriter(pipeline.WriterLLM(cfg, logger), judge, pipeline.ShowFrom(cfg), cfg.SummaryLanguage, logger,
+	show, err := pipeline.ShowFrom(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := podcast.NewWriter(pipeline.WriterLLM(cfg, logger), judge, show, cfg.SummaryLanguage, logger,
 		podcast.WithLocation(cfg.DigestLocation))
 	d.PublishedAt = time.Now()
 	script, ws, err := w.WriteWithStats(ctx, d)

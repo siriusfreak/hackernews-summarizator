@@ -6,7 +6,31 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"hackernews-summarizator/internal/podcast/voices"
 )
+
+// TTS profiles, the values of TTS_PROFILE: which TTS model the podcast speaks
+// with. Each has its own server, voices and QA thresholds
+// (podcast.QAProfileFor), so switching models is this one setting.
+const (
+	// TTSProfileRussian is the native Russian model: Qwen3-TTS 12Hz 1.7B
+	// Base + ru-stress LoRA behind the tts-ru-prep sidecar (stack
+	// qwen3-tts-ru). Host A speaks with the server's preset albus865, host B
+	// with the embedded reference ruls-2826, cloned per request.
+	TTSProfileRussian = "ru"
+	// TTSProfileGerman is the German-tuned Qwen3-TTS 0.6B CustomVoice (stack
+	// qwen3-tts) with its built-in speakers vivian and aiden. It cannot clone
+	// a reference.
+	TTSProfileGerman = "de"
+)
+
+// ttsDefaults are each profile's server and voices, used when TTS_BASE_URL
+// or PODCAST_VOICES is unset.
+var ttsDefaults = map[string]struct{ baseURL, voices string }{
+	TTSProfileRussian: {"http://qwen3-tts-ru.qwen3-tts-ru.svc.cluster.local:8000/v1", "albus865," + voices.Prefix + "ruls-2826"},
+	TTSProfileGerman:  {"http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1", "vivian,aiden"},
+}
 
 type Config struct {
 	TavilyAPIKey    string
@@ -41,16 +65,24 @@ type Config struct {
 	// Podcast: a two-host audio episode rendered from each digest and posted
 	// as a reply to its channel announcement.
 	PodcastEnabled bool
-	TTSBaseURL     string
+	// TTSProfile picks the TTS model (TTSProfileRussian or TTSProfileGerman):
+	// its QA thresholds and the defaults of TTSBaseURL and PodcastVoices. It
+	// is explicit on purpose: guessing the model from the URL would break on
+	// the first port-forward or renamed service.
+	TTSProfile string
+	TTSBaseURL string
 	// TTSLanguage is the English language name Qwen3-TTS expects: it accepts
 	// "Russian" but answers 400 to "ru".
 	TTSLanguage string
 	// WhisperBaseURL enables the transcription check of every synthesized
 	// chunk; "" turns the check off (the podcast still renders).
-	WhisperBaseURL  string
-	WhisperModel    string
-	PodcastDir      string
-	PodcastVoices   [2]string // TTS voices: [0] host A (female), [1] host B (male)
+	WhisperBaseURL string
+	WhisperModel   string
+	PodcastDir     string
+	// PodcastVoices are the TTS voices, [0] host A (female), [1] host B
+	// (male): a voice the server offers ("albus865") or "ref:<name>", a
+	// reference recording embedded in the binary (package voices).
+	PodcastVoices   [2]string
 	PodcastHosts    [2]string // spoken host names, same order as PodcastVoices
 	PodcastShowName string
 	// PodcastLookback bounds which digests get a podcast, so switching the
@@ -124,6 +156,13 @@ func LoadForTools() (*Config, error) {
 		return nil, fmt.Errorf("NEBIUS_API_KEY is required")
 	}
 	return cfg, nil
+}
+
+// LoadForRender reads the configuration for a tool that only renders audio
+// from a script it is given (cmd/podcastdry -script): no model is called and
+// nothing is posted, so no secret is required.
+func LoadForRender() (*Config, error) {
+	return parse()
 }
 
 // parse reads and validates every setting without enforcing which secrets
@@ -318,7 +357,13 @@ func parsePodcast(cfg *Config) error {
 		cfg.PodcastEnabled = enabled
 	}
 
-	cfg.TTSBaseURL = envOr("TTS_BASE_URL", "http://qwen3-tts.qwen3-tts.svc.cluster.local:8000/v1")
+	cfg.TTSProfile = strings.ToLower(envOr("TTS_PROFILE", TTSProfileRussian))
+	defaults, ok := ttsDefaults[cfg.TTSProfile]
+	if !ok {
+		return fmt.Errorf("invalid TTS_PROFILE %q: want %q (native Russian model) or %q (German-tuned CustomVoice)",
+			cfg.TTSProfile, TTSProfileRussian, TTSProfileGerman)
+	}
+	cfg.TTSBaseURL = envOr("TTS_BASE_URL", defaults.baseURL)
 
 	// The spoken language follows the article's language unless set, but the
 	// TTS server wants its own spelling of it.
@@ -333,7 +378,10 @@ func parsePodcast(cfg *Config) error {
 	cfg.PodcastDir = envOr("PODCAST_DIR", "/data/podcasts")
 
 	var err error
-	if cfg.PodcastVoices, err = pair("PODCAST_VOICES", envOr("PODCAST_VOICES", "vivian,aiden")); err != nil {
+	if cfg.PodcastVoices, err = pair("PODCAST_VOICES", envOr("PODCAST_VOICES", defaults.voices)); err != nil {
+		return err
+	}
+	if err := checkVoices(cfg.TTSProfile, cfg.PodcastVoices); err != nil {
 		return err
 	}
 	if cfg.PodcastHosts, err = pair("PODCAST_HOSTS", envOr("PODCAST_HOSTS", "Марина,Олег")); err != nil {
@@ -382,6 +430,24 @@ func pair(name, raw string) ([2]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// checkVoices fails at startup on a voice the render could only meet as an
+// error on every chunk: a reference that is not embedded, or a reference on a
+// model that cannot clone one. Server voices are checked against the server
+// by the renderer's preflight.
+func checkVoices(profile string, entries [2]string) error {
+	for _, e := range entries {
+		v, err := voices.Parse(e)
+		if err != nil {
+			return fmt.Errorf("invalid PODCAST_VOICES entry %q: %w", e, err)
+		}
+		if v.Ref != nil && profile != TTSProfileRussian {
+			return fmt.Errorf("invalid PODCAST_VOICES entry %q: TTS_PROFILE %q has only built-in voices; reference voices need %q",
+				e, profile, TTSProfileRussian)
+		}
+	}
+	return nil
 }
 
 // ttsLanguage maps the ways people write Russian to the one spelling the TTS
