@@ -5,21 +5,29 @@ import { storyPath } from '../lib/links';
 import { TagLinks } from './Tags';
 
 export function StoryMeta({ story }: { story: Story }) {
+  // Ссылку, присланную боту в канал, на Hacker News не обсуждали: ни баллов,
+  // ни комментариев у неё нет, и «0 баллов · 0 комментариев» читалось бы как
+  // провал.
+  const fromHN = Boolean(story.discussUrl);
   return (
     <p className="story-meta">
-      <span title="Рейтинг на Hacker News">
-        {formatNumber(story.score)} {plural(story.score, 'балл', 'балла', 'баллов')}
-      </span>
-      <span aria-hidden="true" className="dot">
-        ·
-      </span>
-      <span>
-        {formatNumber(story.numComments)}{' '}
-        {plural(story.numComments, 'комментарий', 'комментария', 'комментариев')}
-      </span>
-      <span aria-hidden="true" className="dot">
-        ·
-      </span>
+      {fromHN && (
+        <>
+          <span title="Рейтинг на Hacker News">
+            {formatNumber(story.score)} {plural(story.score, 'балл', 'балла', 'баллов')}
+          </span>
+          <span aria-hidden="true" className="dot">
+            ·
+          </span>
+          <span>
+            {formatNumber(story.numComments)}{' '}
+            {plural(story.numComments, 'комментарий', 'комментария', 'комментариев')}
+          </span>
+          <span aria-hidden="true" className="dot">
+            ·
+          </span>
+        </>
+      )}
       <time dateTime={machineDate(story.publishedAt)}>{formatDateTime(story.publishedAt)}</time>
     </p>
   );

@@ -22,6 +22,7 @@ import (
 	"google.golang.org/genai"
 
 	"hackernews-summarizator/internal/domain"
+	"hackernews-summarizator/internal/fetcher/github"
 	"hackernews-summarizator/internal/fetcher/tavily"
 	"hackernews-summarizator/internal/store"
 	"hackernews-summarizator/internal/textguard"
@@ -69,10 +70,19 @@ type webClient interface {
 	Extract(ctx context.Context, urls []string) ([]tavily.ExtractResult, error)
 }
 
+// RepoReader reads a GitHub repository for a deep dive into it;
+// *github.Client implements it.
+type RepoReader interface {
+	// DossierFor reads the repository rawURL points into; ok is false, with
+	// nothing fetched, for a link that points into none.
+	DossierFor(ctx context.Context, rawURL string) (github.Dossier, bool, error)
+}
+
 type Generator struct {
 	llm         adkmodel.LLM
 	judge       adkmodel.LLM
-	web         webClient // nil: no web research, no fresh fetch
+	web         webClient  // nil: no web research, no fresh fetch
+	repos       RepoReader // nil: a repository is fetched as a page
 	store       store.DigestStore
 	telegram    Publisher
 	language    string
@@ -112,6 +122,15 @@ func New(
 		g.web = tavilyClient
 	}
 	return g
+}
+
+// ReadReposWith has a deep dive into a story that links a GitHub repository
+// read the repository (its dossier) instead of fetching the repository's
+// page. Call it before the first run; nil is ignored.
+func (g *Generator) ReadReposWith(r RepoReader) {
+	if r != nil {
+		g.repos = r
+	}
 }
 
 // OnPublished registers fn to run after each digest is saved, whether or not

@@ -33,10 +33,18 @@ type Summarizer struct {
 	logger       *slog.Logger
 }
 
+// RepoReader reads files of public GitHub repositories for the
+// read_repo_file tool; *github.Client implements it.
+type RepoReader interface {
+	ReadPath(ctx context.Context, repo, path string) (string, error)
+}
+
 // New builds the summarizer. llm is the generator model; judge is a SEPARATE
 // model used for quality review (deliberately not the generator — a model does
-// not reliably catch its own blind spots, e.g. CJK leakage).
-func New(llm adkmodel.LLM, judge adkmodel.LLM, tavilyClient *tavily.Client, language string, maxToolCalls int, logger *slog.Logger) (*Summarizer, error) {
+// not reliably catch its own blind spots, e.g. CJK leakage). repos gives the
+// agent read_repo_file, to check a repository's claims against its files; nil
+// leaves the tool out.
+func New(llm adkmodel.LLM, judge adkmodel.LLM, tavilyClient *tavily.Client, repos RepoReader, language string, maxToolCalls int, logger *slog.Logger) (*Summarizer, error) {
 	searchTool, err := functiontool.New(functiontool.Config{
 		Name:        "search_web",
 		Description: "Search the web for additional context, related articles, or background information on a topic. Returns titles, URLs, and snippets.",
@@ -95,12 +103,26 @@ Formatting rules:
 - Always search for additional context before writing the summary
 - TERMINOLOGY: Use terms the way a Russian tech blogger would naturally write. Three options: (1) use the adopted Russian word if it exists (приложение, уязвимость, сервер), (2) use a transliterated/russified English term when that's how people actually say it (файн-тюнинг, деплоймент, пулл-реквест, харассмент, опенсорс), (3) keep English as-is only for abbreviations and very short terms (CI/CD, API, PR). NEVER produce awkward literal translations that nobody uses ("тонкая настройка" for fine-tuning, "раздражение коллеги" for harassment, "запрос на извлечение" for pull request).`, language, language)
 
+	tools := []tool.Tool{searchTool, extractTool}
+	if repos != nil {
+		repoTool, err := functiontool.New(functiontool.Config{
+			Name: "read_repo_file",
+			Description: "Read a file of a public GitHub repository, or list a directory: a benchmark result, a source file, " +
+				"a config, a doc. Use it to check what a repository actually does and what backs its claims. repo is " +
+				"\"owner/name\"; path is relative to the repository root (\"\" lists the root).",
+		}, makeRepoHandler(repos))
+		if err != nil {
+			return nil, fmt.Errorf("create repo tool: %w", err)
+		}
+		tools = append(tools, repoTool)
+	}
+
 	a, err := llmagent.New(llmagent.Config{
 		Name:        "news_summarizer",
 		Model:       llm,
 		Description: "Summarizes tech news articles with additional context from web research",
 		Instruction: instruction,
-		Tools:       []tool.Tool{searchTool, extractTool},
+		Tools:       tools,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create agent: %w", err)
@@ -184,6 +206,25 @@ func makeExtractHandler(tc *tavily.Client) func(tool.Context, ExtractInput) (Ext
 			text = text[:10000]
 		}
 		return ExtractOutput{Content: text}, nil
+	}
+}
+
+type RepoFileInput struct {
+	Repo string `json:"repo"`
+	Path string `json:"path"`
+}
+
+type RepoFileOutput struct {
+	Content string `json:"content"`
+}
+
+func makeRepoHandler(repos RepoReader) func(tool.Context, RepoFileInput) (RepoFileOutput, error) {
+	return func(ctx tool.Context, input RepoFileInput) (RepoFileOutput, error) {
+		text, err := repos.ReadPath(ctx, input.Repo, input.Path)
+		if err != nil {
+			return RepoFileOutput{}, fmt.Errorf("read %s %q: %w", input.Repo, input.Path, err)
+		}
+		return RepoFileOutput{Content: text}, nil
 	}
 }
 
@@ -273,8 +314,7 @@ func (s *Summarizer) Summarize(ctx context.Context, story domain.Story, content 
 		return domain.Summary{}, fmt.Errorf("create session: %w", err)
 	}
 
-	userMsg := fmt.Sprintf("Summarize this article and its HN discussion.\n\nTitle: %s\nArticle URL: %s\nDiscussion URL: %s\n\nArticle content:\n%s\n\nHackerNews comments:\n%s",
-		story.Title, story.URL, story.DiscussURL, content.ArticleText, content.Comments)
+	userMsg := userMessage(story, content)
 
 	input := genai.NewContentFromText(userMsg, genai.RoleUser)
 	sessionID := sess.Session.ID()
@@ -339,6 +379,40 @@ func (s *Summarizer) Summarize(ctx context.Context, story domain.Story, content 
 	}
 
 	return domain.Summary{}, fmt.Errorf("agent produced no output for story %s", story.ExternalID)
+}
+
+// repoBrief is what the summarizer is told when the link is a GitHub
+// repository. Written from a README alone, a summary retells the pitch: the
+// Strata post put "GPU от 8 ГБ VRAM" where the README says 12 GB or more,
+// and presented the author's speed figures as facts.
+const repoBrief = `The link is a GitHub repository, not an article. The material below is a dossier the service read
+from the GitHub API: the repository's record, its README, docs, releases, commits, most discussed issues and file
+tree. Review the repository; do not retell its README.
+
+Before writing, open 1-3 files with read_repo_file that the headline claim rests on: a benchmark result, the core
+source file, the doc the README points to for "how it works". The FILE TREE at the end of the dossier lists what
+exists. Then cover, in this order of importance:
+1. HOW IT WORKS: the mechanism as the code and docs show it (languages, main components, what it is built on), and
+   what is actually new.
+2. CLAIMS vs EVIDENCE: for each headline claim (speed, memory, supported hardware, model sizes, compatibility) say
+   what backs it: a benchmark file or test in the repository, or only the README. A claim nothing in the repository
+   backs is the author's («по заявлению автора»), never a verified fact.
+3. MATURITY: age (created, last push), stars and forks, how often it ships, how many contributors and how much of
+   the code is one person's, license; what the most discussed issues say breaks, if anything.
+4. REQUIREMENTS AND LIMITS exactly as the repository states them (hardware, OS, sizes, quantization): copy a figure
+   with its unit and scope, never round, widen or generalise it.
+The TL;DR is the post's teaser: what the project does and what makes it notable, in plain words. Language shares,
+star counts, release numbers and benchmark tables belong in the bullets, not there.
+A repository's summary may run to ~330 words (hard cap 380).`
+
+// userMessage is the turn that hands the agent the story.
+func userMessage(story domain.Story, content domain.FetchedContent) string {
+	if content.Repo != "" {
+		return fmt.Sprintf("Review this GitHub repository and its HN discussion.\n\n%s\n\nTitle: %s\nRepository: %s (%s)\nDiscussion URL: %s\n\nRepository dossier:\n%s\n\nHackerNews comments:\n%s",
+			repoBrief, story.Title, content.Repo, story.URL, story.DiscussURL, content.ArticleText, content.Comments)
+	}
+	return fmt.Sprintf("Summarize this article and its HN discussion.\n\nTitle: %s\nArticle URL: %s\nDiscussion URL: %s\n\nArticle content:\n%s\n\nHackerNews comments:\n%s",
+		story.Title, story.URL, story.DiscussURL, content.ArticleText, content.Comments)
 }
 
 func (s *Summarizer) runAgent(ctx context.Context, storyID, sessionID string, input *genai.Content) (string, bool) {

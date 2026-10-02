@@ -16,9 +16,21 @@ type Story struct {
 	PostedAt    time.Time
 }
 
+// SourceOnDemand is the source of the stories the bot summarizes from links
+// posted in the chat: their ids are "ondemand-<hash of the URL>", and they
+// have no score, no comments and no discussion.
+const SourceOnDemand = "ondemand"
+
 type FetchedContent struct {
 	ArticleText string
 	Comments    string
+	// Title is the page's own headline when the fetch learned it, "" when
+	// not. Only the bot uses it: a link posted in the chat comes with no
+	// headline but its host.
+	Title string
+	// Repo is "owner/name" when ArticleText is a GitHub repository's
+	// dossier rather than a page, so the summarizer reviews the repository.
+	Repo string
 }
 
 type RelatedLink struct {

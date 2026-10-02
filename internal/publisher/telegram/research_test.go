@@ -151,6 +151,51 @@ func TestPublishWithoutResearchButton(t *testing.T) {
 	}
 }
 
+// The bot's answer to a link posted in the chat: a reply that returns its id
+// and carries the research button only when both the bot (which stored the
+// story) and the client's switch ask for it.
+func TestPublishReplyResearchButton(t *testing.T) {
+	ondemand := story
+	ondemand.SourceName, ondemand.StoryID, ondemand.DiscussURL = "ondemand", "ondemand-0123456789abcdef", ""
+	button := `"reply_markup": {"inline_keyboard": [[
+		{"text": "🔎 Разбор и подкаст", "callback_data": "rs:ondemand:ondemand-0123456789abcdef"}
+	]]},`
+	tests := []struct {
+		name       string
+		opts       []Option
+		research   bool
+		wantButton bool
+	}{
+		{"stored story, button on", []Option{WithResearchButton(true)}, true, true},
+		{"story not stored", []Option{WithResearchButton(true)}, false, false},
+		{"button off", nil, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rc := &recorder{}
+			c := researchClient(t, rc, replyID(91), tt.opts...)
+
+			id, err := c.PublishReply(context.Background(), 90, ondemand, tt.research)
+			if err != nil || id != 91 {
+				t.Fatalf("PublishReply = %d, %v; want 91", id, err)
+			}
+			markup := ""
+			if tt.wantButton {
+				markup = button
+			}
+			assertJSON(t, rc.only(t).body, `{
+				"chat_id": "@hn_digest",
+				"text": `+jsonString(t, formatMessage(ondemand, "https://digest.example", ""))+`,
+				"parse_mode": "HTML",
+				"disable_web_page_preview": false,
+				`+markup+`
+				"reply_to_message_id": 90,
+				"allow_sending_without_reply": true
+			}`)
+		})
+	}
+}
+
 // callback_data over 64 bytes fails the whole sendMessage; the post must go
 // out without the button instead.
 func TestPublishOmitsButtonThatCannotBeEncoded(t *testing.T) {

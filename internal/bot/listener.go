@@ -62,10 +62,27 @@ type Service struct {
 	jobs        chan urlJob
 	research    ResearchConfig
 	callbacks   chan *CallbackQuery
+	stories     StoryStore
 }
 
 // Option adjusts a Service built by New.
 type Option func(*Service)
+
+// StoryStore records the summaries of links posted in the chat;
+// *postgres.Store implements it.
+type StoryStore interface {
+	// SaveOnDemand stores the summary, overwriting an earlier one of the
+	// same link; a zero TelegramMsgID keeps the stored post id.
+	SaveOnDemand(ctx context.Context, summary domain.Summary) error
+}
+
+// WithStories stores every on-demand summary. Without a store the reply's
+// links lead nowhere: «Подробнее →» opens the story's page on the site and
+// the research button researches the stored story, so an unstored reply goes
+// out with neither.
+func WithStories(st StoryStore) Option {
+	return func(s *Service) { s.stories = st }
+}
 
 type urlJob struct {
 	msgID      int64
@@ -238,7 +255,7 @@ func (s *Service) process(ctx context.Context, job urlJob) {
 	defer cancel()
 
 	story := domain.Story{
-		SourceName: "ondemand",
+		SourceName: domain.SourceOnDemand,
 		ExternalID: ondemandID(job.url),
 		URL:        job.url,
 		Title:      titleFromURL(job.url),
@@ -251,6 +268,11 @@ func (s *Service) process(ctx context.Context, job urlJob) {
 		_ = s.telegram.SendText(cctx, job.msgID, "⚠ Не удалось получить содержимое страницы: "+err.Error())
 		return
 	}
+	// The host is only the fallback headline: the bold line of the reply and
+	// the H1 of the story's page.
+	if t := strings.TrimSpace(content.Title); t != "" {
+		story.Title = t
+	}
 
 	summary, err := s.summarizer.Summarize(cctx, story, content)
 	if err != nil {
@@ -259,12 +281,42 @@ func (s *Service) process(ctx context.Context, job urlJob) {
 		return
 	}
 
-	// `Summarize` may have left an empty Title — that's fine, formatMessage skips it.
-	if err := s.telegram.PublishReply(cctx, job.msgID, summary); err != nil {
+	// Stored before the reply goes out, so its links work from the first
+	// second: «Подробнее →» opens the story's page, and a press of the
+	// research button finds the story. An unstored reply carries neither (an
+	// empty StoryID drops the page link and the button).
+	stored := s.save(cctx, summary)
+	reply := summary
+	if !stored {
+		reply.StoryID = ""
+	}
+	msgID, err := s.telegram.PublishReply(cctx, job.msgID, reply, stored)
+	if err != nil {
 		s.logger.Warn("on-demand publish failed", "url", job.url, "err", err)
 		return
 	}
-	s.logger.Info("on-demand summary published", "url", job.url, "took", time.Since(job.receivedAt))
+	// The reply's id goes with the story: the deep dive is announced under
+	// it, and the podcast under the announcement.
+	if stored && msgID != 0 {
+		summary.TelegramMsgID = msgID
+		if !s.save(cctx, summary) {
+			s.logger.Warn("on-demand reply id not stored; the story's deep dive will stay on the site", "url", job.url, "msg_id", msgID)
+		}
+	}
+	s.logger.Info("on-demand summary published", "url", job.url, "story", summary.StoryID, "title", summary.Title,
+		"repo", content.Repo, "stored", stored, "msg_id", msgID, "took", time.Since(job.receivedAt))
+}
+
+// save stores an on-demand summary and reports whether it is stored.
+func (s *Service) save(ctx context.Context, summary domain.Summary) bool {
+	if s.stories == nil {
+		return false
+	}
+	if err := s.stories.SaveOnDemand(ctx, summary); err != nil {
+		s.logger.Warn("on-demand summary not stored", "story", summary.StoryID, "err", err)
+		return false
+	}
+	return true
 }
 
 // --- helpers ---

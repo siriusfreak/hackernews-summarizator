@@ -34,6 +34,8 @@ type fakeTelegram struct {
 	batches [][]Update
 	polls   []map[string]any // getUpdates bodies
 	calls   []apiCall        // everything else
+	// msgID, when set, is the message_id sendMessage answers with.
+	msgID int64
 }
 
 type apiCall struct {
@@ -83,7 +85,12 @@ func (ft *fakeTelegram) serve(w http.ResponseWriter, r *http.Request) {
 
 	ft.mu.Lock()
 	ft.calls = append(ft.calls, apiCall{method: method, body: body})
+	msgID := ft.msgID
 	ft.mu.Unlock()
+	if method == "sendMessage" && msgID != 0 {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": msgID}})
+		return
+	}
 	_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 }
 

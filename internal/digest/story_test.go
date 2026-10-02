@@ -17,6 +17,7 @@ import (
 	"google.golang.org/genai"
 
 	"hackernews-summarizator/internal/domain"
+	"hackernews-summarizator/internal/fetcher/github"
 	"hackernews-summarizator/internal/fetcher/tavily"
 	"hackernews-summarizator/internal/store"
 )
@@ -849,6 +850,121 @@ func TestSameURL(t *testing.T) {
 	for _, c := range differ {
 		if sameURL(c[0], c[1]) {
 			t.Errorf("%q vs %q: the same", c[0], c[1])
+		}
+	}
+}
+
+// fakeRepos reads every repository link as the Strata repository.
+type fakeRepos struct {
+	err   error
+	asked []string
+}
+
+func (f *fakeRepos) DossierFor(ctx context.Context, rawURL string) (github.Dossier, bool, error) {
+	f.asked = append(f.asked, rawURL)
+	if _, ok := github.ParseURL(rawURL); !ok {
+		return github.Dossier{}, false, nil
+	}
+	if f.err != nil {
+		return github.Dossier{}, false, f.err
+	}
+	return github.Dossier{Repo: "Niko1221/Strata", Title: "Niko1221/Strata — Qwen3.8-Flash-Next on any consumer hardware",
+		Text: "GITHUB REPOSITORY Niko1221/Strata\nREADME (may be cut off):\nNVIDIA or AMD graphics card (12 GB or more)"}, true, nil
+}
+
+func repoSummary() domain.Summary {
+	s := storySummary()
+	s.Title = "Show HN: Strata – a 125B MoE on a gaming PC"
+	s.ArticleURL = "https://github.com/Niko1221/Strata"
+	s.Text = "Strata запускает Qwen3.8-Flash-Next на игровом ПК."
+	return s
+}
+
+// A story that links a repository is researched from the repository's
+// dossier, not from its page; the outline is told to weigh the README's
+// claims against the repository.
+func TestRunStoryRepository(t *testing.T) {
+	r := newStoryRig(true)
+	repos := &fakeRepos{}
+	r.g.ReadReposWith(repos)
+	if _, err := r.g.RunStory(context.Background(), repoSummary()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(repos.asked, []string{"https://github.com/Niko1221/Strata"}) {
+		t.Errorf("repos asked for %q", repos.asked)
+	}
+	// The page is not fetched again; the discussion still is.
+	if len(r.web.extracted) != 1 || !slices.Equal(r.web.extracted[0], []string{"https://news.ycombinator.com/item?id=49883471"}) {
+		t.Errorf("extracted %q", r.web.extracted)
+	}
+	outlines := r.llm.containing("planning a long-form deep dive into ONE story")
+	if len(outlines) != 1 {
+		t.Fatalf("%d outline prompts", len(outlines))
+	}
+	for _, want := range []string{
+		"The story is a GitHub repository (Niko1221/Strata)",
+		"THE REPOSITORY (read from the GitHub API now: its record, README, docs, releases, commits, issues and file tree; may be cut off):\n" +
+			"GITHUB REPOSITORY Niko1221/Strata\n",
+		"THE HACKER NEWS DISCUSSION",
+	} {
+		if !strings.Contains(outlines[0], want) {
+			t.Errorf("outline prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(outlines[0], "THE ARTICLE (") || strings.Contains(outlines[0], `"evidence"`) {
+		t.Errorf("outline prompt treats the repository as an article or drops the discussion:\n%s", outlines[0])
+	}
+
+	// A repository the API refuses is fetched as a page.
+	r = newStoryRig(true)
+	r.g.ReadReposWith(&fakeRepos{err: errors.New("rate limit")})
+	p := r.g.fetchStory(context.Background(), repoSummary())
+	if p.repo != "" || len(r.web.extracted) != 1 || r.web.extracted[0][0] != "https://github.com/Niko1221/Strata" {
+		t.Errorf("repo %q, extracted %q", p.repo, r.web.extracted)
+	}
+}
+
+// A link summarized on demand has no score, no comments and no discussion:
+// the material says so instead of "0 баллов, 0 комментариев" and an empty
+// thread, the outline plans an "evidence" angle in place of the discussion,
+// and no section is asked to present the sides of a debate nobody had.
+func TestRunStoryWithoutDiscussion(t *testing.T) {
+	r := newStoryRig(true)
+	s := storySummary()
+	s.SourceName, s.StoryID = domain.SourceOnDemand, "ondemand-0123456789abcdef"
+	s.DiscussURL, s.Score, s.NumComments = "", 0, 0
+	d, err := r.g.RunStory(context.Background(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Slug != "story-ondemand-ondemand-0123456789abcdef" {
+		t.Errorf("slug %q", d.Slug)
+	}
+	outline := r.llm.containing("planning a long-form deep dive into ONE story")[0]
+	for _, want := range []string{
+		"This story was not posted to Hacker News: there is no discussion to report",
+		`"angle" says which of the three the section takes: "facts", "discussion" or "context", or "evidence" in place of "discussion".`,
+		"(sent to the channel directly, not posted to Hacker News: there is no discussion)",
+	} {
+		if !strings.Contains(outline, want) {
+			t.Errorf("outline prompt lacks %q", want)
+		}
+	}
+	for _, unwanted := range []string{"0 баллов", "THE HACKER NEWS DISCUSSION", "Обсуждение: "} {
+		if strings.Contains(outline, unwanted) {
+			t.Errorf("outline prompt carries %q", unwanted)
+		}
+	}
+	sections := r.llm.containing(noDiscussionRule)
+	if len(sections) == 0 {
+		t.Error("no section prompt carries the no-discussion rule")
+	}
+	if got := r.llm.containing("present the strongest version of both sides"); len(got) != 0 {
+		t.Errorf("%d section prompts ask for the sides of a debate", len(got))
+	}
+	for _, src := range r.store.saved.Sources {
+		if strings.Contains(src.Title, "Hacker News") {
+			t.Errorf("sources list a discussion: %+v", r.store.saved.Sources)
 		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"hackernews-summarizator/internal/bot"
 	"hackernews-summarizator/internal/config"
 	"hackernews-summarizator/internal/digest"
+	"hackernews-summarizator/internal/fetcher/github"
 	"hackernews-summarizator/internal/fetcher/tavily"
 	"hackernews-summarizator/internal/model/openaicompat"
 	"hackernews-summarizator/internal/orchestrator"
@@ -210,6 +211,12 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 	}
 
 	tavilyClient := tavily.NewClient(cfg.TavilyAPIKey, logger)
+	// A link into a GitHub repository is read as a repository (README, docs,
+	// releases, commits, issues, the file tree) by the feed, the bot and the
+	// deep dives; everything else, and a repository the API refuses, is
+	// fetched by Tavily.
+	repos := github.NewClient(cfg.GitHubToken, logger)
+	contentFetcher := github.NewFetcher(repos, tavilyClient, logger)
 
 	// withFallback keeps the pipeline alive when the configured model is missing
 	// from the provider, rejects our request shape, or answers with nothing.
@@ -229,7 +236,7 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 	llm := withFallback(cfg.NebiusModel)
 	judge := withFallback(cfg.JudgeModel)
 
-	summarizer, err := agent.New(llm, judge, tavilyClient, cfg.SummaryLanguage, cfg.MaxToolCalls, logger)
+	summarizer, err := agent.New(llm, judge, tavilyClient, repos, cfg.SummaryLanguage, cfg.MaxToolCalls, logger)
 	if err != nil {
 		return nil, fmt.Errorf("init agent summarizer: %w", err)
 	}
@@ -245,7 +252,7 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 	a.publisher = telegram.NewClientWithOptions(cfg.TelegramToken, cfg.TelegramChatID, cfg.SiteBaseURL, cfg.TelegramIVRHash,
 		append([]telegram.Option{telegram.WithResearchButton(buttons)}, tgOpts...)...)
 
-	a.orch = orchestrator.New(sources, tavilyClient, summarizer, a.publisher, st, cfg.TopN, logger)
+	a.orch = orchestrator.New(sources, contentFetcher, summarizer, a.publisher, st, cfg.TopN, logger)
 
 	if cfg.PodcastEnabled {
 		a.podcast = newPodcastWorker(cfg, st, judge, a.publisher, logger)
@@ -257,6 +264,7 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 		// The digest wants long prose, not deliberation: low reasoning effort
 		// keeps the token budget for the article and cuts latency several-fold.
 		a.digest = digest.New(llm, judge, tavilyClient, st, a.publisher, cfg.SummaryLanguage, cfg.SiteBaseURL, cfg.TelegramIVRHash, logger)
+		a.digest.ReadReposWith(repos)
 		if a.podcast != nil {
 			// Start the episode right after the announcement instead of at
 			// the next poll. The one generator writes the daily digest and
@@ -287,12 +295,13 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 	// On-demand bot listener — summarizes any URL posted in the configured
 	// chat and answers the research button. Disabled if TELEGRAM_CHAT_ID isn't
 	// numeric (e.g. @channelname), because we need a numeric id to match
-	// incoming Chat.ID against an allowlist.
-	a.bot, err = bot.New(a.publisher, tavilyClient, summarizer, logger, bot.WithResearch(bot.ResearchConfig{
+	// incoming Chat.ID against an allowlist. Its replies are stored, so their
+	// «Подробнее →» opens a page and their research button has a story.
+	a.bot, err = bot.New(a.publisher, contentFetcher, summarizer, logger, bot.WithResearch(bot.ResearchConfig{
 		Service:        a.research,
 		SiteBaseURL:    cfg.SiteBaseURL,
 		UserDailyLimit: cfg.ResearchUserDailyLimit,
-	}))
+	}), bot.WithStories(st))
 	if err != nil {
 		logger.Warn("bot listener disabled", "err", err)
 	}

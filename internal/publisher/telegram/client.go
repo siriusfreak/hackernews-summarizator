@@ -143,17 +143,25 @@ func (c *Client) Publish(ctx context.Context, summary domain.Summary) (int64, er
 	return c.sendReturningID(ctx, msg)
 }
 
-// PublishReply posts a summary as a reply to a specific message in the default chat.
-// Used by the on-demand bot listener.
-func (c *Client) PublishReply(ctx context.Context, replyToMessageID int64, summary domain.Summary) error {
-	return c.send(ctx, sendMessageRequest{
+// PublishReply posts a summary as a reply to a specific message in the default
+// chat and returns the reply's message id: the on-demand bot listener's answer
+// to a link posted in the chat. research asks for the research button, which
+// the reply gets under the same rule as a feed post (WithResearchButton); the
+// caller asks only for a story it has stored, as a press of the button
+// researches the stored story.
+func (c *Client) PublishReply(ctx context.Context, replyToMessageID int64, summary domain.Summary, research bool) (int64, error) {
+	msg := sendMessageRequest{
 		ChatID:                c.chatID,
 		Text:                  formatMessage(summary, c.siteBaseURL, c.ivRHash),
 		ParseMode:             "HTML",
 		DisableWebPagePreview: false,
 		ReplyToMessageID:      replyToMessageID,
 		AllowSendWithoutReply: true,
-	})
+	}
+	if research && c.researchButton {
+		msg.ReplyMarkup = researchKeyboard(summary.SourceName, summary.StoryID)
+	}
+	return c.sendReturningID(ctx, msg)
 }
 
 // SendText posts a plain HTML-escaped string as a reply (or top-level if

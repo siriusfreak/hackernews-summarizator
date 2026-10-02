@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -102,6 +103,7 @@ func (c *Client) Fetch(ctx context.Context, story domain.Story) (domain.FetchedC
 		text := truncate(r.RawContent, 15000)
 		if strings.EqualFold(r.URL, story.URL) || r.URL == story.URL {
 			content.ArticleText = text
+			content.Title = firstHeading(r.RawContent)
 		} else {
 			content.Comments = text
 		}
@@ -224,6 +226,33 @@ func (c *Client) doExtract(ctx context.Context, data []byte) ([]ExtractResult, e
 	}
 
 	return result.Results, nil
+}
+
+// headingLinkRe is a markdown link inside a heading; the heading keeps its text.
+var headingLinkRe = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+
+// firstHeading is the page's H1 as Tavily's markdown renders it ("# Title"),
+// looked for among the first lines only: further down, a "# " line is more
+// likely a comment's heading or a code block's comment than the page's own.
+// "" when there is none.
+func firstHeading(md string) string {
+	lines := strings.SplitN(md, "\n", 80)
+	for _, l := range lines[:min(len(lines), 79)] {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(l), "# ")
+		if !ok {
+			continue
+		}
+		rest = strings.ReplaceAll(headingLinkRe.ReplaceAllString(rest, "$1"), "**", "")
+		rest = strings.Trim(strings.Join(strings.Fields(rest), " "), "*_ ")
+		if rest == "" {
+			continue
+		}
+		if r := []rune(rest); len(r) > 200 {
+			rest = string(r[:200]) + "…"
+		}
+		return rest
+	}
+	return ""
 }
 
 func truncate(s string, maxLen int) string {

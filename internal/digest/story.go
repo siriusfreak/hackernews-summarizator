@@ -39,6 +39,11 @@ const (
 	// two are the primary sources (the researcher's own write-up, the
 	// lab's incident report) often enough to be worth a fetch each.
 	maxRelatedFetched = 2
+	// repoMaxRunes is a repository's dossier (github.Dossier), which the
+	// GitHub reader already keeps near 25 000 runes: its README, docs and
+	// issues are the whole of what a deep dive into a repository has, where
+	// an article story has the article and its discussion.
+	repoMaxRunes = 26000
 )
 
 // angleDiscussion is the outline's angle of the section on what the Hacker
@@ -139,9 +144,10 @@ func (g *Generator) RunStory(ctx context.Context, s domain.Summary) (domain.Dige
 	}
 	material := storyMaterial(s, pages)
 	log.Info("digest: story research: building", "title", s.Title, "article_runes", runeLen(pages.article),
-		"discussion_runes", runeLen(pages.discussion), "summary_runes", runeLen(s.Text), "related_pages", len(pages.related))
+		"discussion_runes", runeLen(pages.discussion), "summary_runes", runeLen(s.Text), "related_pages", len(pages.related),
+		"repo", pages.repo)
 
-	ol, err := g.buildStoryOutline(ctx, s, material)
+	ol, err := g.buildStoryOutline(ctx, s, pages, material)
 	if err != nil {
 		return domain.Digest{}, fmt.Errorf("story research %s: outline: %w", slug, err)
 	}
@@ -157,6 +163,9 @@ func (g *Generator) RunStory(ctx context.Context, s domain.Summary) (domain.Dige
 		gen := storyGenre
 		gen.craft += otherAngles(ol, sec)
 		gen.disagree = discussionRule(ol, sec)
+		if !hasDiscussion(s) {
+			gen.disagree = noDiscussionRule
+		}
 		text, err := g.composeSection(ctx, gen, ol, sec, material, numberedResearch(results), recaps)
 		if err != nil {
 			return "", err
@@ -313,7 +322,7 @@ func storyAnnouncement(url, title, teaser, ivRHash string, podcast bool) string 
 //   - a number in the title must be the material's, for the same thing: the
 //     49884363 title said «открыл 300 000 камер» where the material has
 //     ~300 000 devices (170 000 of them cameras). groundTitle checks it.
-func (g *Generator) buildStoryOutline(ctx context.Context, s domain.Summary, material string) (outline, error) {
+func (g *Generator) buildStoryOutline(ctx context.Context, s domain.Summary, pages storyPages, material string) (outline, error) {
 	prompt := fmt.Sprintf(`You are the editor of a %s-language tech channel, planning a long-form deep dive into ONE story
 that readers asked to have taken apart.
 
@@ -323,10 +332,10 @@ Plan exactly %d sections. Each section is one ANGLE on this story. The usual thr
 2. "discussion": what the discussion argues — the strongest version of each side, as its authors argued it;
 3. "context": prior art, alternatives, what it changes and for whom.
 Adapt them to the story; drop an angle the material cannot fill rather than padding it.
-
+%s
 Rules:
 - Every section must have a clear angle, not just a topic label, and the sections must not overlap.
-- "angle" says which of the three the section takes: "facts", "discussion" or "context".
+- "angle" says which of the three the section takes: "facts", "discussion" or "context"%s.
 - "query" is a web-search query (English) for background beyond the material below. It must name something
   concrete: this story's company, product, person or incident, or a named earlier incident, law, project or
   product it connects to. Never a bare concept ("hardcoded secrets", "privacy vs transparency"): those find
@@ -340,7 +349,7 @@ Rules:
 Respond with ONLY valid JSON, no other text:
 {"title":"...","lead":"one-sentence hook in %s","sections":[{"heading":"...","angle":"facts","focus":"what this section argues, 1-2 sentences","query":"..."}]}
 
-%s`, g.language, targetSections, g.language, g.language, material)
+%s`, g.language, targetSections, outlineHints(s, pages), evidenceAngle(s), g.language, g.language, material)
 
 	raw, err := g.complete(ctx, prompt)
 	if err != nil {
@@ -358,12 +367,57 @@ Respond with ONLY valid JSON, no other text:
 	return ol, nil
 }
 
+// outlineHints adapts the usual angles to a story that is a GitHub
+// repository, or has no discussion (a link summarized on demand). The
+// Strata repository's summary retold its README's figures as facts, one of
+// them wrong; a deep dive must weigh them against what the repository shows.
+func outlineHints(s domain.Summary, p storyPages) string {
+	var b strings.Builder
+	if p.repo != "" {
+		b.WriteString(`
+The story is a GitHub repository (` + p.repo + `), and the material has its dossier: the record, README, docs,
+releases, commits, most discussed issues and file tree. Take the repository apart rather than retell its README:
+how it actually works (from the docs and the code layout: what it is built on, what is new), which headline claims
+the repository backs with benchmark files, tests or measurements and which are only the README's, and how mature it
+is (age, release cadence, contributors and how much is one person's work, license, what the issues say breaks).
+`)
+	}
+	if !hasDiscussion(s) {
+		b.WriteString(`
+This story was not posted to Hacker News: there is no discussion to report, so plan no "discussion" section.
+Take an "evidence" angle in its place: what backs the story's claims, what contradicts them and what is still
+unproven.
+`)
+	}
+	return b.String()
+}
+
+// evidenceAngle adds the "evidence" angle to the outline's list for a story
+// with no discussion.
+func evidenceAngle(s domain.Summary) string {
+	if hasDiscussion(s) {
+		return ""
+	}
+	return `, or "evidence" in place of "discussion"`
+}
+
+// noDiscussionRule replaces the disagreement line of a deep dive into a
+// story with no discussion: told to present "both sides as their authors
+// argued it", a section would have to invent the authors.
+const noDiscussionRule = "There is no discussion of this story: never attribute views to commenters, «сообщество» or users the material does not quote."
+
+// hasDiscussion reports whether the story has a discussion of its own: a
+// feed story does, a link summarized on demand does not.
+func hasDiscussion(s domain.Summary) bool { return strings.TrimSpace(s.DiscussURL) != "" }
+
 // storyPages is what a fresh fetch found, as plain text: "" for a page that
 // could not be fetched.
 type storyPages struct {
 	article    string
 	discussion string
 	related    []relatedPage // pages the summary cites, those that came back
+	// repo is "owner/name" when article is a GitHub repository's dossier.
+	repo string
 }
 
 type relatedPage struct {
@@ -382,12 +436,26 @@ type relatedPage struct {
 // for), so a cited page never becomes "the article" when the article itself
 // failed.
 func (g *Generator) fetchStory(ctx context.Context, s domain.Summary) storyPages {
-	if g.web == nil {
-		return storyPages{}
-	}
+	var p storyPages
 	articleURL := s.ArticleURL
 	if sameURL(articleURL, s.DiscussURL) {
 		articleURL = "" // an Ask HN post: the page is the discussion
+	}
+	// A repository is read as one, as the summary was (github.Fetcher): its
+	// page is GitHub's navigation around a README cut short.
+	if g.repos != nil && articleURL != "" {
+		d, ok, err := g.repos.DossierFor(ctx, articleURL)
+		switch {
+		case err != nil:
+			g.logger.Warn("digest: could not read the repository; fetching its page instead", "story", s.StoryID,
+				"url", articleURL, "err", err)
+		case ok:
+			p.article, p.repo = truncate(d.Text, repoMaxRunes), d.Repo
+			articleURL = ""
+		}
+	}
+	if g.web == nil {
+		return p
 	}
 	var urls []string
 	if articleURL != "" {
@@ -408,14 +476,13 @@ func (g *Generator) fetchStory(ctx context.Context, s domain.Summary) storyPages
 		urls = append(urls, l.URL)
 	}
 	if len(urls) == 0 {
-		return storyPages{}
+		return p
 	}
 	results, err := g.web.Extract(ctx, urls)
 	if err != nil {
 		g.logger.Warn("digest: story fetch failed; writing from the stored summary", "story", s.StoryID, "err", err)
-		return storyPages{}
+		return p
 	}
-	var p storyPages
 	var unmatched []string
 	for _, r := range results {
 		switch {
@@ -464,18 +531,33 @@ func storyMaterial(s domain.Summary, p storyPages) string {
 		return text
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "### %s (%d баллов, %d комментариев)\nURL: %s\nОбсуждение: %s\n\n",
-		s.Title, s.Score, s.NumComments, s.ArticleURL, s.DiscussURL)
+	if hasDiscussion(s) {
+		fmt.Fprintf(&b, "### %s (%d баллов, %d комментариев)\nURL: %s\nОбсуждение: %s\n\n",
+			s.Title, s.Score, s.NumComments, s.ArticleURL, s.DiscussURL)
+	} else {
+		// A link summarized on demand: no score, no comments, no thread.
+		// "0 баллов, 0 комментариев" and an empty thread would read as a story
+		// nobody cared about.
+		fmt.Fprintf(&b, "### %s\nURL: %s\n(sent to the channel directly, not posted to Hacker News: there is no discussion)\n\n",
+			s.Title, s.ArticleURL)
+	}
 	fmt.Fprintf(&b, "SUMMARY (written when the story was published):\n%s\n\n", strings.TrimSpace(s.Text))
-	fmt.Fprintf(&b, "THE ARTICLE (fetched now; may be cut off):\n%s\n\n", orNone(p.article))
+	if p.repo != "" {
+		fmt.Fprintf(&b, "THE REPOSITORY (read from the GitHub API now: its record, README, docs, releases, commits, "+
+			"issues and file tree; may be cut off):\n%s\n\n", p.article)
+	} else {
+		fmt.Fprintf(&b, "THE ARTICLE (fetched now; may be cut off):\n%s\n\n", orNone(p.article))
+	}
 	if len(p.related) > 0 {
 		b.WriteString("RELATED SOURCES (pages the summary cites; fetched now; may be cut off):\n")
 		for _, r := range p.related {
 			fmt.Fprintf(&b, "#### %s (%s)\n%s\n\n", r.title, r.url, r.text)
 		}
 	}
-	fmt.Fprintf(&b, "THE HACKER NEWS DISCUSSION (fetched now, top of the thread first; may be cut off; "+
-		"a line starting with \"name:\" begins that commenter's comment):\n%s\n", orNone(p.discussion))
+	if hasDiscussion(s) {
+		fmt.Fprintf(&b, "THE HACKER NEWS DISCUSSION (fetched now, top of the thread first; may be cut off; "+
+			"a line starting with \"name:\" begins that commenter's comment):\n%s\n", orNone(p.discussion))
+	}
 	return b.String()
 }
 

@@ -33,7 +33,11 @@ var ttsDefaults = map[string]struct{ baseURL, voices string }{
 }
 
 type Config struct {
-	TavilyAPIKey    string
+	TavilyAPIKey string
+	// GitHubToken (GITHUB_TOKEN, optional) raises the GitHub API's limit from
+	// 60 requests an hour to 5 000. A link to a repository is read through
+	// the API (8–10 requests); without the quota it falls back to the page.
+	GitHubToken     string
 	NebiusAPIKey    string
 	NebiusModel     string
 	JudgeModel      string
@@ -170,6 +174,7 @@ func LoadForRender() (*Config, error) {
 func parse() (*Config, error) {
 	cfg := &Config{
 		TavilyAPIKey:    os.Getenv("TAVILY_API_KEY"),
+		GitHubToken:     strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
 		NebiusAPIKey:    os.Getenv("NEBIUS_API_KEY"),
 		NebiusModel:     os.Getenv("NEBIUS_MODEL"),
 		JudgeModel:      os.Getenv("JUDGE_MODEL"),

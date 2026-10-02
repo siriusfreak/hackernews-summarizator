@@ -243,18 +243,47 @@ func (s *Store) MarkProcessed(ctx context.Context, summary domain.Summary) error
 	return err
 }
 
-// RecentSummaries returns stories published in [since, until), most discussed
-// first. Ranking weights comments over score — a story with heavy discussion is
-// more digest-worthy than one that was merely upvoted.
+// SaveOnDemand records a summary the bot wrote for a link posted in the
+// chat, with its reply's message id (summary.TelegramMsgID, 0 = not posted
+// yet). Unlike MarkProcessed it overwrites: the link posted again gets a new
+// summary and a new reply, and its page and its deep dive follow the newer
+// one. A zero id keeps the stored one, so the save before the reply does not
+// erase the post an earlier reply recorded.
+func (s *Store) SaveOnDemand(ctx context.Context, summary domain.Summary) error {
+	if summary.SourceName != domain.SourceOnDemand {
+		return fmt.Errorf("save on-demand story %s/%s: not an on-demand story", summary.SourceName, summary.StoryID)
+	}
+	if summary.Tags == nil {
+		summary.Tags = []string{}
+	}
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO processed_stories (source_name, external_id, title, article_url, discuss_url, summary, processed_at, score, num_comments, tags, tg_message_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULLIF($11::bigint, 0))
+		 ON CONFLICT (source_name, external_id) DO UPDATE SET
+			title = EXCLUDED.title, article_url = EXCLUDED.article_url, discuss_url = EXCLUDED.discuss_url,
+			summary = EXCLUDED.summary, processed_at = EXCLUDED.processed_at, tags = EXCLUDED.tags,
+			tg_message_id = COALESCE(EXCLUDED.tg_message_id, processed_stories.tg_message_id)`,
+		summary.SourceName, summary.StoryID, summary.Title, summary.ArticleURL, summary.DiscussURL, summary.Text, summary.GeneratedAt,
+		summary.Score, summary.NumComments, summary.Tags, summary.TelegramMsgID,
+	)
+	return err
+}
+
+// RecentSummaries returns feed stories published in [since, until), most
+// discussed first. Ranking weights comments over score — a story with heavy
+// discussion is more digest-worthy than one that was merely upvoted. The
+// links summarized on demand are left out: the daily digest reviews what
+// Hacker News discussed, and they have neither score nor discussion.
 func (s *Store) RecentSummaries(ctx context.Context, since, until time.Time, limit int) ([]domain.Summary, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT source_name, external_id, title, article_url, discuss_url, summary, score, num_comments, processed_at
 		   FROM processed_stories
 		  WHERE processed_at >= $1 AND processed_at < $2
 		    AND summary IS NOT NULL AND summary <> ''
+		    AND source_name <> $4
 		  ORDER BY (num_comments * 2 + score) DESC, processed_at DESC
 		  LIMIT $3`,
-		since, until, limit,
+		since, until, limit, domain.SourceOnDemand,
 	)
 	if err != nil {
 		return nil, err

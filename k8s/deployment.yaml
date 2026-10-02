@@ -34,6 +34,16 @@ spec:
                 secretKeyRef:
                   name: summarizator-secrets
                   key: TAVILY_API_KEY
+            # Optional: a link into a GitHub repository is read through the
+            # GitHub API (README, docs, releases, commits, issues, the file
+            # tree; 8-10 requests). Without a token the API allows 60 requests
+            # an hour, past which a repository is fetched as a page.
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: summarizator-secrets
+                  key: GITHUB_TOKEN
+                  optional: true
             - name: NEBIUS_API_KEY
               valueFrom:
                 secretKeyRef:

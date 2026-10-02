@@ -16,7 +16,7 @@ import (
 // configKeys is every variable config reads, so a test's configuration does
 // not depend on what the developer's shell exports.
 var configKeys = []string{
-	"TAVILY_API_KEY", "NEBIUS_API_KEY", "NEBIUS_MODEL", "JUDGE_MODEL", "FALLBACK_MODEL",
+	"TAVILY_API_KEY", "GITHUB_TOKEN", "NEBIUS_API_KEY", "NEBIUS_MODEL", "JUDGE_MODEL", "FALLBACK_MODEL",
 	"NEBIUS_BASE_URL", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "DATABASE_URL", "SUMMARY_LANGUAGE",
 	"FETCH_INTERVAL", "TOP_N", "MAX_TOOL_CALLS", "TELEGRAPH_TOKEN", "TELEGRAPH_AUTHOR",
 	"SITE_BASE_URL", "TELEGRAM_IV_RHASH", "WEB_LISTEN_ADDR", "DIGEST_ENABLED", "REASONING_EFFORT",
