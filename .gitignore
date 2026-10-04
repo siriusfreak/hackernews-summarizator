@@ -4,8 +4,9 @@ internal/web/dist/*
 web/node_modules
 web/dist
 
-# Live credentials: `make deploy` applies this file from the working tree, but
-# it must never reach the repository.
+# A local copy of live credentials, if one is kept: they live in 1Password and
+# reach the cluster from there (`make deploy` no longer applies this file), and
+# must never reach the repository.
 k8s/secret.yaml
 
 # Local build output and per-user settings.

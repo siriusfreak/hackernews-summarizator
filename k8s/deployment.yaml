@@ -37,7 +37,9 @@ spec:
             # Optional: a link into a GitHub repository is read through the
             # GitHub API (README, docs, releases, commits, issues, the file
             # tree; 8-10 requests). Without a token the API allows 60 requests
-            # an hour, past which a repository is fetched as a page.
+            # an hour, past which a repository is fetched as a page. Add it as
+            # a GITHUB_TOKEN field of the summarizator-secrets item in
+            # 1Password: the Secret is synced from there.
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:
