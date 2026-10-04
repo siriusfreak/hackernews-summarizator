@@ -82,6 +82,8 @@ type Renderer struct {
 	ttsSlots int
 	sttSlots int
 	maxRunes int
+	// respell rewrites the text of each TTS request (WithRespell).
+	respell func(string) string
 }
 
 // RendererOption tunes a Renderer.
@@ -98,6 +100,18 @@ func WithTranscriber(t Transcriber) RendererOption {
 // The default is the Russian model's.
 func WithQAProfile(p QAProfile) RendererOption {
 	return func(r *Renderer) { r.qa = p }
+}
+
+// WithRespell rewrites the text of every TTS request with fn, for words the
+// model reads wrong as written (RespellForRussianTTS for the Russian model).
+// Only the request: whisper is checked against the script's own spelling,
+// which is also what the logs and the drop records show.
+func WithRespell(fn func(string) string) RendererOption {
+	return func(r *Renderer) {
+		if fn != nil {
+			r.respell = fn
+		}
+	}
 }
 
 // WithConcurrency overrides the number of concurrent TTS and whisper
@@ -126,6 +140,7 @@ func NewRenderer(sp Speaker, show Show, logger *slog.Logger, opts ...RendererOpt
 		ttsSlots: defaultTTSSlots,
 		sttSlots: defaultSTTSlots,
 		maxRunes: ChunkMaxRunes,
+		respell:  func(s string) string { return s },
 	}
 	for _, o := range opts {
 		o(r)
@@ -135,6 +150,9 @@ func NewRenderer(sp Speaker, show Show, logger *slog.Logger, opts ...RendererOpt
 
 // QA is the TTS profile the renderer checks takes by.
 func (r *Renderer) QA() QAProfile { return r.qa }
+
+// RequestText is the text a TTS request for text carries (WithRespell).
+func (r *Renderer) RequestText(text string) string { return r.respell(text) }
 
 // voiceLister is the TTS service's cheap health check; *tts.Client
 // implements it (GET /audio/voices).
@@ -711,7 +729,7 @@ func (rn *renderRun) speak(ctx context.Context, text string, voice tts.Voice) (t
 	}
 	defer func() { <-rn.tts }()
 	rn.update(func(s *RenderStats) { s.Requests++ })
-	return rn.r.speaker.SpeakAs(ctx, text, voice)
+	return rn.r.speaker.SpeakAs(ctx, rn.r.RequestText(text), voice)
 }
 
 // listen runs the whisper checks on c. It only returns ctx's error: whisper

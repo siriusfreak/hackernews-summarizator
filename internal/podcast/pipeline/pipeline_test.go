@@ -145,6 +145,11 @@ func TestBuild(t *testing.T) {
 	if p.Writer == nil || p.Renderer == nil || !p.WhisperQA || p.Renderer.QA().Name() != "de" {
 		t.Errorf("pipeline %+v", p)
 	}
+	// The respelling is the Russian model's: the German one was measured
+	// worse with a stress mark in the text.
+	if got := p.Renderer.RequestText("Новая модель."); got != "Новая модель." {
+		t.Errorf("request text %q", got)
+	}
 	if p.Show.Name != "Дайджест Хакер Ньюс" || p.Show.Hosts[0].Name != "Марина" || p.Show.Hosts[0].Voice != tts.ServerVoice("vivian") ||
 		p.Show.Hosts[1].Name != "Олег" || p.Show.Hosts[1].Voice != tts.ServerVoice("aiden") {
 		t.Errorf("show %+v", p.Show)
@@ -167,6 +172,9 @@ func TestBuildRussian(t *testing.T) {
 	}
 	if p.Renderer.QA().Name() != podcast.ProfileRussian {
 		t.Errorf("QA profile %q", p.Renderer.QA().Name())
+	}
+	if got := p.Renderer.RequestText("Новая модель."); got != "Новая модэ́ль." {
+		t.Errorf("request text %q: the Russian model is sent «модэ́ль»", got)
 	}
 	a, b := p.Show.Hosts[0].Voice, p.Show.Hosts[1].Voice
 	if a != tts.ServerVoice("albus865") || b.Ref == nil || b.Name != "ref:ruls-2826" || !strings.HasPrefix(b.Ref.Text(), "Но кто ж она") {

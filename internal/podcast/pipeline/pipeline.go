@@ -49,6 +49,10 @@ func Build(cfg *config.Config, judge adkmodel.LLM, logger *slog.Logger) (*Pipeli
 		podcast.WithLocation(cfg.DigestLocation))
 
 	opts := []podcast.RendererOption{podcast.WithQAProfile(qa)}
+	if qa.Name() == podcast.ProfileRussian {
+		// «модель» goes to the model as «модэ́ль»: it softens the д otherwise.
+		opts = append(opts, podcast.WithRespell(podcast.RespellForRussianTTS))
+	}
 	if cfg.WhisperBaseURL != "" {
 		opts = append(opts, podcast.WithTranscriber(stt.New(cfg.WhisperBaseURL, cfg.WhisperModel, whisperLanguage, logger)))
 	}
