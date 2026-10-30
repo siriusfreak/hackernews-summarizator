@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"hackernews-summarizator/internal/domain"
+	"hackernews-summarizator/internal/summarizer"
 )
 
 type Client struct {
@@ -49,23 +50,11 @@ type chatResponse struct {
 }
 
 func (c *Client) systemPrompt() string {
-	return fmt.Sprintf(`You are a concise tech news summarizer for a Telegram channel.
-Your task: summarize the article AND the community discussion (HackerNews comments).
-
-Rules:
-- Write in %s
-- Keep the summary under 300 words
-- Start with a 1-2 sentence TL;DR
-- Then list key points from the article (use "- " for bullets)
-- Then notable opinions/insights from the comments section
-- IMPORTANT: Use ONLY plain text. NO markdown (no **, no ## , no `+"`"+`). NO HTML tags. Use line breaks and "- " bullets for structure.
-- Be objective and informative
-- If article content seems missing or irrelevant, focus on what is available`, c.language)
+	return summarizer.DirectSystemPrompt(c.language)
 }
 
 func (c *Client) Summarize(ctx context.Context, story domain.Story, content domain.FetchedContent) (domain.Summary, error) {
-	userPrompt := fmt.Sprintf("Title: %s\n\nArticle:\n%s\n\nHackerNews Comments:\n%s",
-		story.Title, content.ArticleText, content.Comments)
+	userPrompt := summarizer.DirectUserPrompt(story, content)
 
 	reqBody := chatRequest{
 		Model: c.model,

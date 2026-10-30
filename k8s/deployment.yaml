@@ -46,6 +46,28 @@ spec:
                   name: summarizator-secrets
                   key: GITHUB_TOKEN
                   optional: true
+            # Claude (Messages API) answers every model call while
+            # ANTHROPIC_API_KEY is set: CLAUDE_MODEL writes (feed, digest, deep
+            # dives, podcast script), CLAUDE_JUDGE_MODEL checks, and
+            # CLAUDE_FALLBACK_MODEL takes over on errors and refusals (not
+            # behind the judge, which is the same model). CLAUDE_EFFORT is
+            # output_config.effort, the counterpart of REASONING_EFFORT. The
+            # Secret anthropic-api-key is synced from 1Password into this
+            # namespace. Rollback: drop ANTHROPIC_API_KEY and the service is
+            # back on Token Factory with the NEBIUS_* settings below.
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: anthropic-api-key
+                  key: password
+            - name: CLAUDE_MODEL
+              value: "claude-haiku-5-5"
+            - name: CLAUDE_JUDGE_MODEL
+              value: "claude-sonnet-5-5"
+            - name: CLAUDE_FALLBACK_MODEL
+              value: "claude-sonnet-5-5"
+            - name: CLAUDE_EFFORT
+              value: "low"
             - name: NEBIUS_API_KEY
               valueFrom:
                 secretKeyRef:

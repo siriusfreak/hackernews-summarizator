@@ -25,6 +25,7 @@ var configKeys = []string{
 	"PODCAST_DIR", "PODCAST_VOICES", "PODCAST_HOSTS", "PODCAST_SHOW_NAME", "PODCAST_LOOKBACK",
 	"PODCAST_REASONING_EFFORT",
 	"RESEARCH_ENABLED", "RESEARCH_DAILY_LIMIT", "RESEARCH_USER_DAILY_LIMIT",
+	"ANTHROPIC_API_KEY", "CLAUDE_MODEL", "CLAUDE_JUDGE_MODEL", "CLAUDE_FALLBACK_MODEL", "CLAUDE_EFFORT",
 }
 
 // loadConfig loads the service configuration from exactly env (plus
@@ -144,6 +145,30 @@ func TestBuildResearchWiring(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// With ANTHROPIC_API_KEY alone the service loads and wires: Token Factory's
+// key is not required any more.
+func TestBuildOnClaude(t *testing.T) {
+	tg := newFakeBotAPI("WIRING-TOKEN")
+	srv := httptest.NewServer(tg)
+	defer srv.Close()
+	cfg := loadConfig(t, map[string]string{
+		"TAVILY_API_KEY": "tvly-test", "ANTHROPIC_API_KEY": "sk-ant-test",
+		"TELEGRAM_TOKEN": "WIRING-TOKEN", "TELEGRAM_CHAT_ID": "-100123",
+		"RESEARCH_ENABLED": "true", "DIGEST_ENABLED": "true", "PODCAST_ENABLED": "true",
+		"PODCAST_DIR": t.TempDir(),
+	})
+	if !cfg.UsesClaude() {
+		t.Fatal("ANTHROPIC_API_KEY did not switch the models to Claude")
+	}
+	a, err := build(cfg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), telegram.WithAPIBase(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.digest == nil || a.podcast == nil || a.researchWorker == nil || a.bot == nil {
+		t.Errorf("app %+v", a)
 	}
 }
 

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -56,6 +57,25 @@ type Config struct {
 	ReasoningEffort string
 	ModelMaxTokens  int
 
+	// AnthropicAPIKey (ANTHROPIC_API_KEY) switches every model call to
+	// Claude (UsesClaude); without it the service runs on Token Factory, so
+	// rolling back is dropping the variable. With it NEBIUS_API_KEY is no
+	// longer required.
+	AnthropicAPIKey string
+	// ClaudeModel replaces NebiusModel (the feed, the digest, the deep
+	// dives, the podcast script), ClaudeJudgeModel replaces JudgeModel and
+	// ClaudeFallbackModel replaces FallbackModel; "" turns the fallback off.
+	// A fallback equal to the model it backs is not wrapped (the judge's, by
+	// default).
+	ClaudeModel         string
+	ClaudeJudgeModel    string
+	ClaudeFallbackModel string
+	// ClaudeEffort is output_config.effort for every Claude call, the
+	// counterpart of ReasoningEffort. Claude has no "none": thinking is
+	// adaptive (never sent as disabled: Sonnet 5.5 answers that with a 400),
+	// and the effort sets how much of it there is.
+	ClaudeEffort string
+
 	DigestEnabled   bool
 	SiteBaseURL     string // public origin of the web UI, used in Telegram links
 	TelegramIVRHash string // Instant View template hash; empty = plain links
@@ -96,7 +116,8 @@ type Config struct {
 	// model only ("none" by default): with "low" DeepSeek-V4-Flash returned an
 	// empty answer 3 times in 65 calls, with "none" 0 in 110 and faster. The
 	// writer's fallback keeps ReasoningEffort: GLM-5.3 on "none" writes its
-	// reasoning into the script (see pipeline.WriterLLM).
+	// reasoning into the script (see pipeline.WriterLLM). Token Factory only:
+	// on Claude the writer uses ClaudeEffort.
 	PodcastReasoningEffort string
 
 	// Research: a deep dive into one story, with its podcast, that anyone
@@ -125,6 +146,27 @@ func ParseHHMM(s string) (hour, minute int, err error) {
 	return t.Hour(), t.Minute(), nil
 }
 
+// UsesClaude reports whether the models are Claude's: ANTHROPIC_API_KEY is
+// set. Otherwise they are Token Factory's, as before the move.
+func (c *Config) UsesClaude() bool { return c.AnthropicAPIKey != "" }
+
+// ModelNames are the models in use, for the log: the one that writes, the
+// judge, and the fallback behind both ("" for none).
+func (c *Config) ModelNames() (model, judge, fallback string) {
+	if c.UsesClaude() {
+		return c.ClaudeModel, c.ClaudeJudgeModel, c.ClaudeFallbackModel
+	}
+	return c.NebiusModel, c.JudgeModel, c.FallbackModel
+}
+
+// requireModelKey fails without a key for either provider.
+func (c *Config) requireModelKey() error {
+	if !c.UsesClaude() && c.NebiusAPIKey == "" {
+		return fmt.Errorf("ANTHROPIC_API_KEY or NEBIUS_API_KEY is required")
+	}
+	return nil
+}
+
 // Load reads the configuration of the long-running service and requires every
 // secret it needs to run.
 func Load() (*Config, error) {
@@ -135,8 +177,8 @@ func Load() (*Config, error) {
 	if cfg.TavilyAPIKey == "" {
 		return nil, fmt.Errorf("TAVILY_API_KEY is required")
 	}
-	if cfg.NebiusAPIKey == "" {
-		return nil, fmt.Errorf("NEBIUS_API_KEY is required")
+	if err := cfg.requireModelKey(); err != nil {
+		return nil, err
 	}
 	if cfg.TelegramToken == "" {
 		return nil, fmt.Errorf("TELEGRAM_TOKEN is required")
@@ -156,8 +198,8 @@ func LoadForTools() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.NebiusAPIKey == "" {
-		return nil, fmt.Errorf("NEBIUS_API_KEY is required")
+	if err := cfg.requireModelKey(); err != nil {
+		return nil, err
 	}
 	return cfg, nil
 }
@@ -278,6 +320,10 @@ func parse() (*Config, error) {
 		cfg.ModelMaxTokens = n
 	}
 
+	if err := parseClaude(cfg); err != nil {
+		return nil, err
+	}
+
 	cfg.DigestAt = os.Getenv("DIGEST_AT")
 	if cfg.DigestAt == "" {
 		cfg.DigestAt = "06:00,20:00"
@@ -315,6 +361,33 @@ func parse() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// claudeEfforts are the values output_config.effort accepts.
+var claudeEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+
+// parseClaude reads the Claude settings. They are validated even without
+// ANTHROPIC_API_KEY, like every other setting: a typo should not wait for the
+// day the key is added.
+func parseClaude(cfg *Config) error {
+	cfg.AnthropicAPIKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	// Haiku is the counterpart of DeepSeek-V4-Flash: the cheap, fast model
+	// that writes. The judge and the fallback are Sonnet, as MiniMax-M3 and
+	// GLM-5.3 were the stronger models behind it.
+	cfg.ClaudeModel = envOr("CLAUDE_MODEL", "claude-haiku-5-5")
+	cfg.ClaudeJudgeModel = envOr("CLAUDE_JUDGE_MODEL", "claude-sonnet-5-5")
+	// Set to "" to run without a fallback, like FALLBACK_MODEL.
+	cfg.ClaudeFallbackModel = strings.TrimSpace(os.Getenv("CLAUDE_FALLBACK_MODEL"))
+	if _, ok := os.LookupEnv("CLAUDE_FALLBACK_MODEL"); !ok {
+		cfg.ClaudeFallbackModel = "claude-sonnet-5-5"
+	}
+	// low, as REASONING_EFFORT: the feed and the digest want prose, not
+	// deliberation.
+	cfg.ClaudeEffort = strings.ToLower(envOr("CLAUDE_EFFORT", "low"))
+	if !slices.Contains(claudeEfforts, cfg.ClaudeEffort) {
+		return fmt.Errorf("invalid CLAUDE_EFFORT %q: want one of %s", cfg.ClaudeEffort, strings.Join(claudeEfforts, ", "))
+	}
+	return nil
 }
 
 func parseResearch(cfg *Config) error {

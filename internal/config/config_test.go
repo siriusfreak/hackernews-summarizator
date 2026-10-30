@@ -19,6 +19,7 @@ var configKeys = []string{
 	"PODCAST_DIR", "PODCAST_VOICES", "PODCAST_HOSTS", "PODCAST_SHOW_NAME", "PODCAST_LOOKBACK",
 	"PODCAST_REASONING_EFFORT",
 	"RESEARCH_ENABLED", "RESEARCH_DAILY_LIMIT", "RESEARCH_USER_DAILY_LIMIT", "RESEARCH_SITE_DAILY_LIMIT",
+	"ANTHROPIC_API_KEY", "CLAUDE_MODEL", "CLAUDE_JUDGE_MODEL", "CLAUDE_FALLBACK_MODEL", "CLAUDE_EFFORT",
 }
 
 // setEnv clears every config variable, then sets env. t.Setenv records the
@@ -271,11 +272,17 @@ func TestLoadRequirements(t *testing.T) {
 		renderErr string
 	}{
 		{"all secrets", serviceSecrets, "", "", ""},
-		{"nothing set", nil, "TAVILY_API_KEY is required", "NEBIUS_API_KEY is required", ""},
+		{"nothing set", nil, "TAVILY_API_KEY is required", "ANTHROPIC_API_KEY or NEBIUS_API_KEY is required", ""},
 		{"only nebius", map[string]string{"NEBIUS_API_KEY": "neb"}, "TAVILY_API_KEY is required", "", ""},
+		{"only anthropic", map[string]string{"ANTHROPIC_API_KEY": "sk-ant"}, "TAVILY_API_KEY is required", "", ""},
 		{"no telegram token", with(serviceSecrets, map[string]string{"TELEGRAM_TOKEN": ""}), "TELEGRAM_TOKEN is required", "", ""},
 		{"no chat id", with(serviceSecrets, map[string]string{"TELEGRAM_CHAT_ID": ""}), "TELEGRAM_CHAT_ID is required", "", ""},
-		{"no nebius", with(serviceSecrets, map[string]string{"NEBIUS_API_KEY": ""}), "NEBIUS_API_KEY is required", "NEBIUS_API_KEY is required", ""},
+		{"no model key", with(serviceSecrets, map[string]string{"NEBIUS_API_KEY": ""}),
+			"ANTHROPIC_API_KEY or NEBIUS_API_KEY is required", "ANTHROPIC_API_KEY or NEBIUS_API_KEY is required", ""},
+		// With Claude, Token Factory's key is no longer needed.
+		{"anthropic instead of nebius", with(serviceSecrets, map[string]string{"NEBIUS_API_KEY": "", "ANTHROPIC_API_KEY": "sk-ant"}), "", "", ""},
+		{"blank anthropic key is no key", with(serviceSecrets, map[string]string{"NEBIUS_API_KEY": "", "ANTHROPIC_API_KEY": "  "}),
+			"ANTHROPIC_API_KEY or NEBIUS_API_KEY is required", "ANTHROPIC_API_KEY or NEBIUS_API_KEY is required", ""},
 		{"parse errors come before missing secrets", map[string]string{"TOP_N": "x"}, "invalid TOP_N", "invalid TOP_N", "invalid TOP_N"},
 	}
 	for _, tc := range cases {
@@ -323,6 +330,88 @@ func TestLoadExistingDefaults(t *testing.T) {
 	expect(t, c.SiteBaseURL, "https://digest.siriusfrk.ru")
 	expect(t, c.WebListenAddr, ":8080")
 	expect(t, c.TelegraphAuthor, "HN Digest")
+}
+
+// claudeSettings is the Claude part of Config in a form that compares with ==.
+type claudeSettings struct {
+	UsesClaude                     bool
+	Model, Judge, Fallback, Effort string
+}
+
+func claudePart(c *Config) claudeSettings {
+	return claudeSettings{c.UsesClaude(), c.ClaudeModel, c.ClaudeJudgeModel, c.ClaudeFallbackModel, c.ClaudeEffort}
+}
+
+func TestClaudeParsing(t *testing.T) {
+	claude := with(serviceSecrets, map[string]string{"NEBIUS_API_KEY": "", "ANTHROPIC_API_KEY": " sk-ant "})
+	cases := []struct {
+		name string
+		env  map[string]string
+		want claudeSettings
+	}{
+		// Without the key the service stays on Token Factory; the Claude
+		// settings are still read and checked.
+		{"no key: Token Factory", serviceSecrets, claudeSettings{false, "claude-haiku-5-5", "claude-sonnet-5-5", "claude-sonnet-5-5", "low"}},
+		{"defaults: Haiku writes, Sonnet judges and backs up, low effort", claude,
+			claudeSettings{true, "claude-haiku-5-5", "claude-sonnet-5-5", "claude-sonnet-5-5", "low"}},
+		{"overridden and trimmed", with(claude, map[string]string{"CLAUDE_MODEL": " claude-sonnet-5-5 ",
+			"CLAUDE_JUDGE_MODEL": "claude-opus-5-5", "CLAUDE_FALLBACK_MODEL": "claude-opus-5-5", "CLAUDE_EFFORT": " High "}),
+			claudeSettings{true, "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5-5", "high"}},
+		{"blank values take the defaults", with(claude, map[string]string{"CLAUDE_MODEL": " ", "CLAUDE_JUDGE_MODEL": "", "CLAUDE_EFFORT": " "}),
+			claudeSettings{true, "claude-haiku-5-5", "claude-sonnet-5-5", "claude-sonnet-5-5", "low"}},
+		{"empty CLAUDE_FALLBACK_MODEL turns the fallback off", with(claude, map[string]string{"CLAUDE_FALLBACK_MODEL": ""}),
+			claudeSettings{true, "claude-haiku-5-5", "claude-sonnet-5-5", "", "low"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnv(t, tc.env)
+			for _, run := range []struct {
+				name string
+				load func() (*Config, error)
+			}{{"Load", Load}, {"LoadForTools", LoadForTools}} {
+				cfg, err := run.load()
+				if err != nil {
+					t.Fatalf("%s: %v", run.name, err)
+				}
+				if got := claudePart(cfg); got != tc.want {
+					t.Errorf("%s: got %+v, want %+v", run.name, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// ModelNames reports the provider in use: Token Factory's models stay what
+// they were without the key.
+func TestModelNames(t *testing.T) {
+	setEnv(t, serviceSecrets)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, j, f := c.ModelNames()
+	expect(t, m+"|"+j+"|"+f, "deepseek-ai/DeepSeek-V4-Flash-0731|MiniMaxAI/MiniMax-M3|zai-org/GLM-5.3")
+
+	setEnv(t, with(serviceSecrets, map[string]string{"ANTHROPIC_API_KEY": "sk-ant"}))
+	if c, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	m, j, f = c.ModelNames()
+	expect(t, m+"|"+j+"|"+f, "claude-haiku-5-5|claude-sonnet-5-5|claude-sonnet-5-5")
+}
+
+func TestClaudeEffortErrors(t *testing.T) {
+	// "none" is Token Factory's; Claude's thinking cannot be switched off.
+	for _, effort := range []string{"none", "minimal", "lowest"} {
+		t.Run(effort, func(t *testing.T) {
+			setEnv(t, with(serviceSecrets, map[string]string{"ANTHROPIC_API_KEY": "sk-ant", "CLAUDE_EFFORT": effort}))
+			for name, load := range map[string]func() (*Config, error){"Load": Load, "LoadForTools": LoadForTools, "LoadForRender": LoadForRender} {
+				if _, err := load(); err == nil || !strings.Contains(err.Error(), "CLAUDE_EFFORT") {
+					t.Errorf("%s error = %v, want one mentioning CLAUDE_EFFORT", name, err)
+				}
+			}
+		})
+	}
 }
 
 // researchSettings is the research part of Config in a form that compares with ==.

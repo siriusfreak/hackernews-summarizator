@@ -8,8 +8,11 @@
 // подкаст"), the story read from a fixture file (no database at all) or, read
 // only, from DATABASE_URL:
 //
-//	NEBIUS_API_KEY=... TAVILY_API_KEY=... go run ./cmd/digestdry \
+//	ANTHROPIC_API_KEY=... TAVILY_API_KEY=... go run ./cmd/digestdry \
 //	  -story hackernews:49883471 -fixture stories.json [-out article.txt]
+//
+// The models are the service's: Claude with ANTHROPIC_API_KEY, Token Factory
+// with NEBIUS_API_KEY alone.
 package main
 
 import (
@@ -27,10 +30,8 @@ import (
 	"hackernews-summarizator/internal/digest"
 	"hackernews-summarizator/internal/domain"
 	"hackernews-summarizator/internal/fetcher/tavily"
-	"hackernews-summarizator/internal/model/openaicompat"
+	"hackernews-summarizator/internal/model/provider"
 	"hackernews-summarizator/internal/store/postgres"
-
-	adkmodel "google.golang.org/adk/model"
 )
 
 // noopPublisher stands in for Telegram so a dry run can't touch the channel.
@@ -147,22 +148,9 @@ func main() {
 		}
 	}
 
-	// Mirror the production digest wiring so a dry run exercises the real config.
-	opts := []openaicompat.Option{
-		openaicompat.WithReasoningEffort(cfg.ReasoningEffort),
-		openaicompat.WithMaxTokens(cfg.ModelMaxTokens),
-	}
-	// Mirror production, fallback included, so a dry run exercises the same path.
-	withFallback := func(id string) adkmodel.LLM {
-		primary := openaicompat.New(cfg.NebiusAPIKey, id, cfg.NebiusBaseURL, opts...)
-		if cfg.FallbackModel == "" {
-			return primary
-		}
-		return openaicompat.NewFallback(primary,
-			openaicompat.New(cfg.NebiusAPIKey, cfg.FallbackModel, cfg.NebiusBaseURL, opts...), logger)
-	}
-
-	llm := withFallback(cfg.NebiusModel)
+	// Mirror production, provider and fallback included, so a dry run
+	// exercises the same path.
+	llm := provider.Generator(cfg, logger)
 	var tv *tavily.Client
 	if cfg.TavilyAPIKey != "" {
 		tv = tavily.NewClient(cfg.TavilyAPIKey, logger)
@@ -170,7 +158,7 @@ func main() {
 		logger.Warn("TAVILY_API_KEY is not set: no web research, and a deep dive gets no fresh article or discussion")
 	}
 
-	judge := withFallback(cfg.JudgeModel)
+	judge := provider.Judge(cfg, logger)
 
 	gen := digest.New(llm, judge, tv, st, noopPublisher{logger}, cfg.SummaryLanguage, cfg.SiteBaseURL, cfg.TelegramIVRHash, logger)
 

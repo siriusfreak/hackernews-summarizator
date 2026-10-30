@@ -136,6 +136,21 @@ func TestWriterLLMWithoutFallbackModel(t *testing.T) {
 	}
 }
 
+// On Claude the writer is the digest's model with its fallback, on
+// CLAUDE_EFFORT: there is no "none" to give it.
+func TestWriterLLMOnClaude(t *testing.T) {
+	url, seen := fakeLLM(t)
+	cfg := testConfig(url)
+	cfg.AnthropicAPIKey, cfg.NebiusAPIKey = "sk-ant", ""
+	cfg.ClaudeModel, cfg.ClaudeFallbackModel, cfg.ClaudeEffort = "claude-haiku-5-5", "claude-sonnet-5-5", "low"
+	if got := WriterLLM(cfg, quiet()).Name(); got != "claude-haiku-5-5" {
+		t.Errorf("writer %q", got)
+	}
+	if got := seen(); len(got) != 0 {
+		t.Errorf("Token Factory got requests: %+v", got)
+	}
+}
+
 func TestBuild(t *testing.T) {
 	cfg := testConfig("http://llm.invalid/v1")
 	p, err := Build(cfg, nil, quiet())

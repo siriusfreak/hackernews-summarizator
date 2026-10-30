@@ -36,6 +36,12 @@ func TestLiveWriterFallback(t *testing.T) {
 	if cfg.FallbackModel == "" {
 		t.Skip("FALLBACK_MODEL is empty: there is no fallback to test")
 	}
+	// This measures Token Factory's fallback: an ANTHROPIC_API_KEY in the
+	// shell would switch the writer to Claude.
+	cfg.AnthropicAPIKey = ""
+	if cfg.NebiusAPIKey == "" {
+		t.Skip("NEBIUS_API_KEY is empty: this test runs on Token Factory")
+	}
 	cfg.NebiusModel = "zai-org/no-such-model" // answers 404
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 

@@ -12,6 +12,7 @@ import (
 
 	"hackernews-summarizator/internal/config"
 	"hackernews-summarizator/internal/model/openaicompat"
+	"hackernews-summarizator/internal/model/provider"
 	"hackernews-summarizator/internal/podcast"
 	"hackernews-summarizator/internal/podcast/voices"
 	"hackernews-summarizator/internal/stt"
@@ -89,7 +90,14 @@ func ShowFrom(cfg *config.Config) (podcast.Show, error) {
 // the script still "succeeded": 92 turns, 145,691 runes (~193 min). The same
 // run on "low" (TestLiveWriterFallback): every segment on the first attempt in
 // 2-7 s, 96 turns, 13,550 runes (~18 min), 0.26% Latin, no residual gate hits.
+//
+// On Claude (ANTHROPIC_API_KEY) none of that applies: there is no "none"
+// effort and thinking is never sent as disabled, so the writer is the
+// digest's model with its fallback, both on CLAUDE_EFFORT.
 func WriterLLM(cfg *config.Config, logger *slog.Logger) adkmodel.LLM {
+	if cfg.UsesClaude() {
+		return provider.Generator(cfg, logger)
+	}
 	primary := openaicompat.New(cfg.NebiusAPIKey, cfg.NebiusModel, cfg.NebiusBaseURL,
 		openaicompat.WithReasoningEffort(cfg.PodcastReasoningEffort),
 		openaicompat.WithMaxTokens(cfg.ModelMaxTokens))

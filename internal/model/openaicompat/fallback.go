@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"google.golang.org/adk/model"
+	"google.golang.org/genai"
 )
 
 // Fallback runs a secondary model when the primary one cannot answer.
@@ -16,7 +17,10 @@ import (
 // shape its sibling accepts, time out, or burn its whole budget on hidden
 // reasoning and return nothing. All of those leave the pipeline with no text,
 // so the wrapper treats "no usable answer" — not just a transport error — as
-// the trigger and retries the whole request on the fallback model.
+// the trigger and retries the whole request on the fallback model. A refusal
+// (FinishReasonSafety, which the claude package reports for stop_reason
+// "refusal") counts too: Claude Haiku has no server-side fallback, so a
+// classifier false positive there is retried on the fallback model here.
 //
 // Context cancellation is never a fallback reason: that is our own shutdown.
 type Fallback struct {
@@ -50,6 +54,9 @@ func (f *Fallback) GenerateContent(ctx context.Context, req *model.LLMRequest, s
 		case err != nil:
 			f.logger.Warn("model unavailable, falling back",
 				"primary", f.primary.Name(), "fallback", f.fallback.Name(), "err", err)
+		case refused(responses):
+			f.logger.Warn("model refused, falling back",
+				"primary", f.primary.Name(), "fallback", f.fallback.Name())
 		case !hasText(responses):
 			f.logger.Warn("model returned no usable text, falling back",
 				"primary", f.primary.Name(), "fallback", f.fallback.Name())
@@ -99,6 +106,16 @@ func hasText(responses []*model.LLMResponse) bool {
 			if p.Text != "" || p.FunctionCall != nil {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// refused reports a response the model's safety classifiers stopped.
+func refused(responses []*model.LLMResponse) bool {
+	for _, r := range responses {
+		if r != nil && r.FinishReason == genai.FinishReasonSafety {
+			return true
 		}
 	}
 	return false

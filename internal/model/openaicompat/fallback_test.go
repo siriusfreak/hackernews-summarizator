@@ -14,10 +14,11 @@ import (
 )
 
 type fakeLLM struct {
-	name  string
-	text  string
-	err   error
-	calls int
+	name   string
+	text   string
+	finish genai.FinishReason
+	err    error
+	calls  int
 }
 
 func (f *fakeLLM) Name() string { return f.name }
@@ -30,7 +31,8 @@ func (f *fakeLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, st
 			return
 		}
 		yield(&model.LLMResponse{
-			Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: f.text}}},
+			Content:      &genai.Content{Role: "model", Parts: []*genai.Part{{Text: f.text}}},
+			FinishReason: f.finish,
 		}, nil)
 	}
 }
@@ -88,6 +90,22 @@ func TestFallbackUsedWhenPrimaryErrors(t *testing.T) {
 func TestFallbackUsedWhenPrimaryReturnsNothing(t *testing.T) {
 	primary := &fakeLLM{name: "kimi", text: ""}
 	backup := &fakeLLM{name: "glm", text: "запасной"}
+
+	got, err := run(t, NewFallback(primary, backup, quietLogger()))
+
+	if err != nil || got != "запасной" {
+		t.Fatalf("got %q, err %v", got, err)
+	}
+	if backup.calls != 1 {
+		t.Errorf("fallback calls = %d, want 1", backup.calls)
+	}
+}
+
+// A refusal is no answer even with some text before it: Claude Haiku has no
+// server-side fallback, so the fallback model gets the request here.
+func TestFallbackUsedWhenPrimaryRefuses(t *testing.T) {
+	primary := &fakeLLM{name: "claude-haiku-5-5", text: "Начну с", finish: genai.FinishReasonSafety}
+	backup := &fakeLLM{name: "claude-sonnet-5-5", text: "запасной"}
 
 	got, err := run(t, NewFallback(primary, backup, quietLogger()))
 

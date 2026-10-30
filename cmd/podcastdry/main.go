@@ -2,8 +2,11 @@
 // WITHOUT posting to Telegram or writing to the database. Use it to listen to
 // an episode before the worker posts one, or to iterate on the audio.
 //
-//	DATABASE_URL=postgres://... NEBIUS_API_KEY=... TTS_BASE_URL=... WHISPER_BASE_URL=... \
+//	DATABASE_URL=postgres://... ANTHROPIC_API_KEY=... TTS_BASE_URL=... WHISPER_BASE_URL=... \
 //	  go run ./cmd/podcastdry -slug 2026-09-29-2 -out ./out
+//
+// (NEBIUS_API_KEY instead of ANTHROPIC_API_KEY runs it on Token Factory, as
+// the service does without the Anthropic key.)
 //
 // It writes <out>/<slug>.txt (the script, as soon as it exists),
 // <out>/<slug>.mp3 and <out>/<slug>.json (stats and wall time per stage).
@@ -39,7 +42,7 @@ import (
 	"hackernews-summarizator/internal/audio"
 	"hackernews-summarizator/internal/config"
 	"hackernews-summarizator/internal/domain"
-	"hackernews-summarizator/internal/model/openaicompat"
+	"hackernews-summarizator/internal/model/provider"
 	"hackernews-summarizator/internal/podcast"
 	"hackernews-summarizator/internal/podcast/pipeline"
 	"hackernews-summarizator/internal/store/postgres"
@@ -255,18 +258,9 @@ func loadDigest(ctx context.Context, databaseURL, slug string) (domain.Digest, e
 }
 
 // judgeLLM mirrors the service's judge: the digest's judge model with the
-// global reasoning effort and the same fallback.
+// global effort and the same fallback, on the same provider.
 func judgeLLM(cfg *config.Config, logger *slog.Logger) adkmodel.LLM {
-	opts := []openaicompat.Option{
-		openaicompat.WithReasoningEffort(cfg.ReasoningEffort),
-		openaicompat.WithMaxTokens(cfg.ModelMaxTokens),
-	}
-	primary := openaicompat.New(cfg.NebiusAPIKey, cfg.JudgeModel, cfg.NebiusBaseURL, opts...)
-	if cfg.FallbackModel == "" {
-		return primary
-	}
-	return openaicompat.NewFallback(primary,
-		openaicompat.New(cfg.NebiusAPIKey, cfg.FallbackModel, cfg.NebiusBaseURL, opts...), logger)
+	return provider.Judge(cfg, logger)
 }
 
 func writeReport(path string, rep report) error {

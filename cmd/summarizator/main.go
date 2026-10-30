@@ -18,7 +18,7 @@ import (
 	"hackernews-summarizator/internal/digest"
 	"hackernews-summarizator/internal/fetcher/github"
 	"hackernews-summarizator/internal/fetcher/tavily"
-	"hackernews-summarizator/internal/model/openaicompat"
+	"hackernews-summarizator/internal/model/provider"
 	"hackernews-summarizator/internal/orchestrator"
 	"hackernews-summarizator/internal/podcast"
 	"hackernews-summarizator/internal/podcast/pipeline"
@@ -163,12 +163,17 @@ func newPodcastWorker(cfg *config.Config, st *postgres.Store, judge adkmodel.LLM
 	if whisper == "" {
 		whisper = "off"
 	}
+	writerModel, judgeModel, fallbackModel := cfg.ModelNames()
+	writerEffort, fallbackEffort := cfg.PodcastReasoningEffort, cfg.ReasoningEffort
+	if cfg.UsesClaude() {
+		writerEffort, fallbackEffort = cfg.ClaudeEffort, cfg.ClaudeEffort
+	}
 	logger.Info("podcast enabled", "dir", cfg.PodcastDir, "show", cfg.PodcastShowName,
 		"hosts", cfg.PodcastHosts, "voices", cfg.PodcastVoices, "tts_profile", cfg.TTSProfile, "tts", cfg.TTSBaseURL,
 		"tts_language", cfg.TTSLanguage,
-		"whisper", whisper, "whisper_model", cfg.WhisperModel, "writer_model", cfg.NebiusModel,
-		"writer_effort", cfg.PodcastReasoningEffort, "writer_fallback", cfg.FallbackModel,
-		"writer_fallback_effort", cfg.ReasoningEffort, "judge", cfg.JudgeModel,
+		"whisper", whisper, "whisper_model", cfg.WhisperModel, "writer_model", writerModel,
+		"writer_effort", writerEffort, "writer_fallback", fallbackModel,
+		"writer_fallback_effort", fallbackEffort, "judge", judgeModel,
 		"lookback", cfg.PodcastLookback)
 	return worker
 }
@@ -218,23 +223,12 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 	repos := github.NewClient(cfg.GitHubToken, logger)
 	contentFetcher := github.NewFetcher(repos, tavilyClient, logger)
 
-	// withFallback keeps the pipeline alive when the configured model is missing
-	// from the provider, rejects our request shape, or answers with nothing.
-	modelOpts := []openaicompat.Option{
-		openaicompat.WithReasoningEffort(cfg.ReasoningEffort),
-		openaicompat.WithMaxTokens(cfg.ModelMaxTokens),
-	}
-	withFallback := func(id string) adkmodel.LLM {
-		primary := openaicompat.New(cfg.NebiusAPIKey, id, cfg.NebiusBaseURL, modelOpts...)
-		if cfg.FallbackModel == "" {
-			return primary
-		}
-		return openaicompat.NewFallback(primary,
-			openaicompat.New(cfg.NebiusAPIKey, cfg.FallbackModel, cfg.NebiusBaseURL, modelOpts...), logger)
-	}
-
-	llm := withFallback(cfg.NebiusModel)
-	judge := withFallback(cfg.JudgeModel)
+	// Claude with ANTHROPIC_API_KEY, Token Factory otherwise; each with the
+	// fallback model behind it, which keeps the pipeline alive when the
+	// configured model is missing from the provider, rejects our request
+	// shape, refuses, or answers with nothing.
+	llm := provider.Generator(cfg, logger)
+	judge := provider.Judge(cfg, logger)
 
 	summarizer, err := agent.New(llm, judge, tavilyClient, repos, cfg.SummaryLanguage, cfg.MaxToolCalls, logger)
 	if err != nil {
@@ -415,7 +409,13 @@ func main() {
 		_ = websrv.Shutdown(shutdownCtx)
 	}()
 
-	logger.Info("starting summarizator", "interval", cfg.FetchInterval, "topN", cfg.TopN, "maxToolCalls", cfg.MaxToolCalls, "model", cfg.NebiusModel, "judge", cfg.JudgeModel)
+	llmProvider, effort := "tokenfactory", cfg.ReasoningEffort
+	if cfg.UsesClaude() {
+		llmProvider, effort = "claude", cfg.ClaudeEffort
+	}
+	model, judge, fallback := cfg.ModelNames()
+	logger.Info("starting summarizator", "interval", cfg.FetchInterval, "topN", cfg.TopN, "maxToolCalls", cfg.MaxToolCalls,
+		"provider", llmProvider, "model", model, "judge", judge, "fallback", fallback, "effort", effort)
 
 	if err := a.orch.Run(ctx); err != nil {
 		logger.Error("run failed", "err", err)
