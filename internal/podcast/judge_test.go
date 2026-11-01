@@ -1,8 +1,14 @@
 package podcast
 
 import (
+	"context"
+	"iter"
 	"reflect"
+	"sync"
 	"testing"
+
+	adkmodel "google.golang.org/adk/model"
+	"google.golang.org/genai"
 )
 
 func TestParseJudgeReply(t *testing.T) {
@@ -61,5 +67,45 @@ func TestStructuralReject(t *testing.T) {
 		if got := structuralReject(tc.f, flat); got != tc.want {
 			t.Errorf("structuralReject(%+v) = %q, want %q", tc.f, got, tc.want)
 		}
+	}
+}
+
+// schemaLLM records the response schema of every request.
+type schemaLLM struct {
+	mu      sync.Mutex
+	schemas []any
+}
+
+func (f *schemaLLM) Name() string { return "judge" }
+
+func (f *schemaLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		f.mu.Lock()
+		f.schemas = append(f.schemas, req.Config.ResponseJsonSchema)
+		f.mu.Unlock()
+		yield(&adkmodel.LLMResponse{Content: genai.NewContentFromText(`{"unsupported":[]}`, genai.RoleModel)}, nil)
+	}
+}
+
+// Every judge call asks for its verdict as structured output: with a prompt
+// alone Sonnet 5.5 sometimes wrote second thoughts after the JSON, and the
+// segment went out unchecked.
+func TestJudgeAsksForSchema(t *testing.T) {
+	judge := &schemaLLM{}
+	w := &Writer{judge: judge, logger: scriptTestLogger(), show: scriptTestShow}
+	segs := []Segment{{Turns: []Turn{{Host: 0, Text: "Привет."}}}, {Turns: []Turn{{Host: 1, Text: "Пока."}}}}
+	var st WriteStats
+	w.judgeScript(context.Background(), "source", segs, "1 ноября", &st)
+	if len(judge.schemas) != 2 || st.JudgeUnchecked != 0 {
+		t.Fatalf("calls %d, unchecked %d", len(judge.schemas), st.JudgeUnchecked)
+	}
+	for _, s := range judge.schemas {
+		if !reflect.DeepEqual(s, judgeSchema) {
+			t.Fatalf("schema %v", s)
+		}
+	}
+	// The schema must accept what the prompt asks for.
+	if _, err := parseJudgeReply(`{"unsupported":[{"line":1,"quote":"Привет","kind":"claim","source_says":"nothing"}]}`); err != nil {
+		t.Fatal(err)
 	}
 }

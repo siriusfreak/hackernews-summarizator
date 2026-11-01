@@ -193,7 +193,41 @@ func (m *Model) params(req *model.LLMRequest) (anthropic.MessageNewParams, error
 		return p, err
 	}
 	p.Tools = tools
+	schema, err := responseSchema(cfg)
+	if err != nil {
+		return p, err
+	}
+	if schema != nil {
+		p.OutputConfig.Format = anthropic.JSONOutputFormatParam{Schema: schema}
+	}
 	return p, nil
+}
+
+// responseSchema is the JSON schema a caller asked the answer to follow
+// (ResponseJsonSchema, or a genai.Schema with its upper-case types lowered),
+// sent as structured output: the reply is then that JSON and nothing else.
+// Without it the judges' "only JSON" prompt was not enough — Sonnet 5.5
+// sometimes added second thoughts after the object.
+func responseSchema(cfg *genai.GenerateContentConfig) (map[string]any, error) {
+	var src any = cfg.ResponseJsonSchema
+	if cfg.ResponseSchema != nil {
+		src = cfg.ResponseSchema
+	}
+	if src == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return nil, fmt.Errorf("response schema: %w", err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		return nil, fmt.Errorf("response schema: %w", err)
+	}
+	if cfg.ResponseSchema != nil {
+		lowerTypes(schema)
+	}
+	return schema, nil
 }
 
 // toMessages builds the history. ADK puts tool results into user contents,

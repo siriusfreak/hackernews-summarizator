@@ -27,6 +27,31 @@ var judgeKinds = map[string]bool{
 	"number": true, "entity": true, "event": true, "attribution": true, "experience": true, "claim": true,
 }
 
+// judgeSchema is the verdict the prompt asks for, as structured output. The
+// kind stays a free string: an unknown kind is dropped by structuralReject
+// and logged, which says more than a schema refusal would.
+var judgeSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"unsupported": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"line":        map[string]any{"type": "integer"},
+					"quote":       map[string]any{"type": "string"},
+					"kind":        map[string]any{"type": "string"},
+					"source_says": map[string]any{"type": "string"},
+				},
+				"required":             []any{"line", "quote", "kind", "source_says"},
+				"additionalProperties": false,
+			},
+		},
+	},
+	"required":             []any{"unsupported"},
+	"additionalProperties": false,
+}
+
 // judgeScript fact-checks every segment against the WHOLE article, one call
 // per segment, all in parallel (the judge takes 10–45 s per call). The whole
 // article is the source so a callback to another section is not flagged.
@@ -67,7 +92,7 @@ func (w *Writer) judgeScript(ctx context.Context, source string, segs []Segment,
 				return nil
 			}
 			for attempt := 1; attempt <= 2; attempt++ {
-				raw, _, err := completeText(ctx, w.judge, prompt)
+				raw, _, err := completeJSON(ctx, w.judge, prompt, judgeSchema)
 				if err == nil {
 					flags, perr := parseJudgeReply(raw)
 					if perr == nil {

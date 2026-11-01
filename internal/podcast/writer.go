@@ -531,12 +531,26 @@ func (w *Writer) writeSegment(ctx context.Context, name, prompt string, minTurns
 // completeText sends one user message, the way the digest does. It returns the
 // last text part and the finish reason of the last response.
 func completeText(ctx context.Context, llm adkmodel.LLM, prompt string) (string, genai.FinishReason, error) {
+	return complete(ctx, llm, prompt, &genai.GenerateContentConfig{})
+}
+
+// completeJSON is completeText with the answer held to a JSON schema: on
+// Claude it is structured output, so the reply is exactly one object; the
+// Token Factory adapter ignores the schema and the prompt carries the format.
+func completeJSON(ctx context.Context, llm adkmodel.LLM, prompt string, schema map[string]any) (string, genai.FinishReason, error) {
+	return complete(ctx, llm, prompt, &genai.GenerateContentConfig{
+		ResponseMIMEType:   "application/json",
+		ResponseJsonSchema: schema,
+	})
+}
+
+func complete(ctx context.Context, llm adkmodel.LLM, prompt string, cfg *genai.GenerateContentConfig) (string, genai.FinishReason, error) {
 	if llm == nil {
 		return "", "", fmt.Errorf("no model configured")
 	}
 	req := &adkmodel.LLMRequest{
 		Contents: []*genai.Content{genai.NewContentFromText(prompt, genai.RoleUser)},
-		Config:   &genai.GenerateContentConfig{},
+		Config:   cfg,
 	}
 	var out string
 	var finish genai.FinishReason

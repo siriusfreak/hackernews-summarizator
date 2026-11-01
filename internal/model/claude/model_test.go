@@ -278,6 +278,49 @@ func TestGenerate(t *testing.T) {
 
 // Only a budget the SDK will not send plainly goes over a stream; the
 // streamed message is accumulated into the same one response.
+// A caller's response schema goes out as structured output, next to effort.
+func TestStructuredOutput(t *testing.T) {
+	reply := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5",
+		"content":[{"type":"text","text":"{\"unsupported\":[]}"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+	url, sent := fakeAPI(t, jsonReply(reply), jsonReply(reply), jsonReply(reply))
+	m := testModel(url)
+	schema := map[string]any{"type": "object", "properties": map[string]any{"unsupported": map[string]any{"type": "array"}},
+		"required": []any{"unsupported"}, "additionalProperties": false}
+
+	resps := generate(t, m, &model.LLMRequest{
+		Contents: []*genai.Content{genai.NewContentFromText("judge", genai.RoleUser)},
+		Config:   &genai.GenerateContentConfig{ResponseMIMEType: "application/json", ResponseJsonSchema: schema},
+	})
+	if got := resps[len(resps)-1].Content.Parts[0].Text; got != `{"unsupported":[]}` {
+		t.Fatalf("text %q", got)
+	}
+	oc := sent()[0]["output_config"].(map[string]any)
+	format, _ := oc["format"].(map[string]any)
+	if oc["effort"] != "low" || format["type"] != "json_schema" {
+		t.Fatalf("output_config %v", oc)
+	}
+	if got, _ := json.Marshal(format["schema"]); string(got) != `{"additionalProperties":false,"properties":{"unsupported":{"type":"array"}},"required":["unsupported"],"type":"object"}` {
+		t.Fatalf("schema %s", got)
+	}
+
+	// A genai.Schema has upper-case type names; the API wants JSON Schema.
+	generate(t, m, &model.LLMRequest{
+		Contents: []*genai.Content{genai.NewContentFromText("judge", genai.RoleUser)},
+		Config: &genai.GenerateContentConfig{ResponseSchema: &genai.Schema{Type: genai.TypeObject,
+			Properties: map[string]*genai.Schema{"ok": {Type: genai.TypeBoolean}}}},
+	})
+	format = sent()[1]["output_config"].(map[string]any)["format"].(map[string]any)
+	if got, _ := json.Marshal(format["schema"]); !strings.Contains(string(got), `"type":"object"`) || !strings.Contains(string(got), `"type":"boolean"`) {
+		t.Fatalf("types were not lowered: %s", got)
+	}
+
+	// Without a schema the answer stays free text.
+	generate(t, m, &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("write", genai.RoleUser)}})
+	if _, ok := sent()[2]["output_config"].(map[string]any)["format"]; ok {
+		t.Fatal("no schema, no format")
+	}
+}
+
 func TestStreamingForLargeBudget(t *testing.T) {
 	url, sent := fakeAPI(t,
 		jsonReply(textAnswer),
