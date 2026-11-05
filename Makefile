@@ -15,11 +15,8 @@ push: build
 # k8s/secret.yaml is never applied: it would write over the synced Secret, and
 # the operator rewrites it only when the item changes, so an edit made in
 # 1Password would stay reverted.
-MANIFESTS := $(filter-out k8s/secret.yaml,$(wildcard k8s/*.yaml))
-
 deploy:
-	kubectl --context microk8s apply -f k8s/namespace.yaml
-	kubectl --context microk8s apply $(addprefix -f ,$(MANIFESTS))
+	@echo "Manifests are k8s/hackernews in home-infrastructure: commit there, then Sync in Argo CD."
 
 all: push deploy
 
