@@ -2,7 +2,7 @@ IMAGE := registry.i.siriusfrk.ru/hackernews-summarizator
 TAG   := latest
 NS    := hackernews
 
-.PHONY: build push deploy all clean
+.PHONY: build push deploy all
 
 build:
 	docker build --platform linux/amd64 -t $(IMAGE):$(TAG) .
@@ -20,5 +20,3 @@ deploy:
 
 all: push deploy
 
-clean:
-	kubectl --context microk8s delete namespace $(NS) --ignore-not-found
