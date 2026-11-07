@@ -1,4 +1,4 @@
-IMAGE := registry.i.siriusfrk.ru/hackernews-summarizator
+IMAGE := registry.i.siriusfrk.me/hackernews-summarizator
 TAG   := latest
 NS    := hackernews
 
