@@ -144,12 +144,23 @@ func (c *Client) SetPostButtonURL(ctx context.Context, messageID int64, text, ur
 	if messageID == 0 || text == "" || url == "" {
 		return fmt.Errorf("telegram editMessageReplyMarkup: message %d, text %q, url %q: all are required", messageID, text, url)
 	}
+	// A feed report has a button per story: its keyboard is rebuilt from
+	// the store, which knows which of its stories have their deep dive.
+	if handled, err := c.refreshReportKeyboard(ctx, messageID); handled {
+		return err
+	}
+	return c.editReplyMarkup(ctx, messageID, inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{{
+		{Text: text, URL: url},
+	}}})
+}
+
+// editReplyMarkup replaces a post's keyboard; "message is not modified"
+// (the post already has it) is a success.
+func (c *Client) editReplyMarkup(ctx context.Context, messageID int64, kb inlineKeyboardMarkup) error {
 	err := c.callAPI(ctx, "editMessageReplyMarkup", editReplyMarkupRequest{
-		ChatID:    c.chatID,
-		MessageID: messageID,
-		ReplyMarkup: inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{{
-			{Text: text, URL: url},
-		}}},
+		ChatID:      c.chatID,
+		MessageID:   messageID,
+		ReplyMarkup: kb,
 	}, nil)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && strings.Contains(apiErr.Description, "message is not modified") {

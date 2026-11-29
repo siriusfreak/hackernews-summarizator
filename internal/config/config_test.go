@@ -14,7 +14,7 @@ var configKeys = []string{
 	"NEBIUS_BASE_URL", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "DATABASE_URL", "SUMMARY_LANGUAGE",
 	"FETCH_INTERVAL", "TOP_N", "MAX_TOOL_CALLS", "TELEGRAPH_TOKEN", "TELEGRAPH_AUTHOR",
 	"SITE_BASE_URL", "TELEGRAM_IV_RHASH", "WEB_LISTEN_ADDR", "DIGEST_ENABLED", "REASONING_EFFORT",
-	"MODEL_MAX_TOKENS", "DIGEST_AT", "DIGEST_TZ",
+	"MODEL_MAX_TOKENS", "DIGEST_AT", "DIGEST_TZ", "REPORT_AT",
 	"PODCAST_ENABLED", "TTS_PROFILE", "TTS_BASE_URL", "TTS_LANGUAGE", "WHISPER_BASE_URL", "WHISPER_MODEL",
 	"PODCAST_DIR", "PODCAST_VOICES", "PODCAST_HOSTS", "PODCAST_SHOW_NAME", "PODCAST_LOOKBACK",
 	"PODCAST_REASONING_EFFORT",
@@ -502,4 +502,28 @@ func firstValue(m map[string]string) string {
 		return v
 	}
 	return ""
+}
+
+func TestReportAt(t *testing.T) {
+	setEnv(t, with(serviceSecrets, map[string]string{"DATABASE_URL": "postgres://x"}))
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.ReportTimes) != 0 {
+		t.Errorf("ReportTimes = %v, want none by default (a post per story)", cfg.ReportTimes)
+	}
+
+	setEnv(t, with(serviceSecrets, map[string]string{"DATABASE_URL": "postgres://x", "REPORT_AT": "09:00, 13:00,,17:00,21:00"}))
+	if cfg, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.ReportTimes, " ") != "09:00 13:00 17:00 21:00" {
+		t.Errorf("ReportTimes = %v", cfg.ReportTimes)
+	}
+
+	setEnv(t, with(serviceSecrets, map[string]string{"DATABASE_URL": "postgres://x", "REPORT_AT": "9am"}))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REPORT_AT") {
+		t.Errorf("err = %v, want a REPORT_AT error", err)
+	}
 }

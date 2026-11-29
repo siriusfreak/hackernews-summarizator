@@ -83,6 +83,10 @@ type Config struct {
 	DigestAt        string   // raw "HH:MM[,HH:MM...]" in DigestLocation
 	DigestTimes     []string // parsed entries of DigestAt
 	DigestLocation  *time.Location
+	// ReportTimes are the "HH:MM" times (in DigestLocation) of the feed
+	// report: one channel post listing the stories summarized since the last
+	// one. Empty (REPORT_AT unset) keeps a post per story as it comes.
+	ReportTimes     []string
 	TelegraphToken  string
 	TelegraphAuthor string
 
@@ -138,6 +142,23 @@ type Config struct {
 }
 
 // ParseHHMM parses a "HH:MM" clock time.
+// parseTimes splits a comma-separated list of "HH:MM" times; blank entries
+// are skipped, so "" is an empty list.
+func parseTimes(name, raw string) ([]string, error) {
+	var out []string
+	for _, t := range strings.Split(raw, ",") {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if _, _, err := ParseHHMM(t); err != nil {
+			return nil, fmt.Errorf("invalid %s entry %q: %w", name, t, err)
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
 func ParseHHMM(s string) (hour, minute int, err error) {
 	t, err := time.Parse("15:04", strings.TrimSpace(s))
 	if err != nil {
@@ -328,20 +349,19 @@ func parse() (*Config, error) {
 	if cfg.DigestAt == "" {
 		cfg.DigestAt = "06:00,20:00"
 	}
-	// DIGEST_AT holds one or more "HH:MM" times, comma-separated.
-	for _, t := range strings.Split(cfg.DigestAt, ",") {
-		t = strings.TrimSpace(t)
-		if t == "" {
-			continue
-		}
-		if _, _, err := ParseHHMM(t); err != nil {
-			return nil, fmt.Errorf("invalid DIGEST_AT entry %q: %w", t, err)
-		}
-		cfg.DigestTimes = append(cfg.DigestTimes, t)
+	digestTimes, err := parseTimes("DIGEST_AT", cfg.DigestAt)
+	if err != nil {
+		return nil, err
 	}
+	cfg.DigestTimes = digestTimes
 	if len(cfg.DigestTimes) == 0 {
 		return nil, fmt.Errorf("DIGEST_AT has no valid times: %q", cfg.DigestAt)
 	}
+	reportTimes, err := parseTimes("REPORT_AT", os.Getenv("REPORT_AT"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.ReportTimes = reportTimes
 
 	tz := os.Getenv("DIGEST_TZ")
 	if tz == "" {

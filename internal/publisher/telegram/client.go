@@ -36,6 +36,8 @@ type Client struct {
 	// researchButton puts the research button under feed posts
 	// (WithResearchButton).
 	researchButton bool
+	// reportItems tells report posts apart (WithReportItems).
+	reportItems ReportItemsFunc
 }
 
 // Option adjusts a Client built by NewClientWithOptions.
@@ -317,9 +319,10 @@ func formatMessage(s domain.Summary, siteBaseURL, ivRHash string) string {
 
 // teaser keeps the summary's opening claim (the "TL;DR" line the writing prompt
 // asks for) and drops the bullets, links and everything after them.
-func teaser(text string) string {
-	const maxRunes = 320
+func teaser(text string) string { return teaserN(text, 320) }
 
+// teaserN is teaser clipped to maxRunes.
+func teaserN(text string, maxRunes int) string {
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "-") {

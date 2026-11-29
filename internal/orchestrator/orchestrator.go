@@ -25,7 +25,14 @@ type Orchestrator struct {
 	topN       int
 	logger     *slog.Logger
 	pause      time.Duration // pauseBetweenPosts; shortened in tests
+	// queue stores new stories for the feed report instead of posting each
+	// (QueueForReport).
+	queue bool
 }
+
+// QueueForReport makes Run store each new story awaiting the feed report
+// rather than post it: the report lists them a few times a day.
+func (o *Orchestrator) QueueForReport() { o.queue = true }
 
 func New(
 	sources []source.NewsSource,
@@ -84,6 +91,16 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			summary, err := o.summarizer.Summarize(ctx, story, content)
 			if err != nil {
 				o.logger.Error("summarize failed", "story", story.ExternalID, "err", err)
+				continue
+			}
+
+			if o.queue {
+				summary.AwaitingReport = true
+				if err := o.store.MarkProcessed(ctx, summary); err != nil {
+					o.logger.Error("mark processed failed", "story", story.ExternalID, "err", err)
+					continue
+				}
+				o.logger.Info("story queued for the report", "id", story.ExternalID, "title", story.Title)
 				continue
 			}
 

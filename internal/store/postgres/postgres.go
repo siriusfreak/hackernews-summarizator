@@ -129,6 +129,9 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := migrateResearch(ctx, pool); err != nil {
 		return err
 	}
+	if err := migrateReport(ctx, pool); err != nil {
+		return err
+	}
 
 	// The podcast queue scans digests by a published_at lookback window every
 	// couple of minutes; the podcasts side is reached through its primary key.
@@ -234,11 +237,11 @@ func (s *Store) MarkProcessed(ctx context.Context, summary domain.Summary) error
 		summary.Tags = []string{}
 	}
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO processed_stories (source_name, external_id, title, article_url, discuss_url, summary, processed_at, score, num_comments, tags, tg_message_id)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULLIF($11::bigint, 0))
+		`INSERT INTO processed_stories (source_name, external_id, title, article_url, discuss_url, summary, processed_at, score, num_comments, tags, tg_message_id, awaiting_report)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULLIF($11::bigint, 0), $12)
 		 ON CONFLICT (source_name, external_id) DO NOTHING`,
 		summary.SourceName, summary.StoryID, summary.Title, summary.ArticleURL, summary.DiscussURL, summary.Text, summary.GeneratedAt,
-		summary.Score, summary.NumComments, summary.Tags, summary.TelegramMsgID,
+		summary.Score, summary.NumComments, summary.Tags, summary.TelegramMsgID, summary.AwaitingReport,
 	)
 	return err
 }

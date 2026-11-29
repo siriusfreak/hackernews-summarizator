@@ -141,6 +141,20 @@ type Summary struct {
 	// (posted before the id was recorded). The story's deep dive is announced
 	// as a reply to it, and its research button becomes a link to the result.
 	TelegramMsgID int64
+	// AwaitingReport marks a feed story stored without a post of its own: the
+	// next feed report lists it (REPORT_AT) and then records its post.
+	AwaitingReport bool
+	// ReportPos is the story's number in the feed report it went out in (1,
+	// 2, ...); 0 for a story posted on its own.
+	ReportPos int
+}
+
+// ReportItem is one numbered story of a feed report post, with its deep
+// dive's slug once there is one: the post's keyboard is rebuilt from these.
+type ReportItem struct {
+	Pos                int
+	Source, ExternalID string
+	DigestSlug         string
 }
 
 // Research request lifecycle: queued -> running -> done; a failed attempt

@@ -23,6 +23,7 @@ import (
 	"hackernews-summarizator/internal/podcast"
 	"hackernews-summarizator/internal/podcast/pipeline"
 	"hackernews-summarizator/internal/publisher/telegram"
+	"hackernews-summarizator/internal/report"
 	"hackernews-summarizator/internal/research"
 	"hackernews-summarizator/internal/source"
 	"hackernews-summarizator/internal/source/hn"
@@ -131,6 +132,27 @@ func runDigestLoop(ctx context.Context, gen *digest.Generator, st *postgres.Stor
 	}
 }
 
+// runReportLoop posts the feed report at each REPORT_AT time. A restart near
+// a scheduled minute cannot post twice: a report takes the stories it lists
+// off the queue, so a second run finds nothing and posts nothing.
+func runReportLoop(ctx context.Context, rep *report.Reporter, cfg *config.Config, logger *slog.Logger) {
+	for {
+		next, err := nextRun(time.Now().In(cfg.DigestLocation), cfg.ReportTimes, cfg.DigestLocation)
+		if err != nil {
+			logger.Error("report loop: bad REPORT_AT", "err", err)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Until(next)):
+		}
+		if err := rep.Run(ctx, time.Now()); err != nil && ctx.Err() == nil {
+			logger.Error("report failed", "err", err)
+		}
+	}
+}
+
 // shutdownWait bounds how long shutdown waits for the podcast and research
 // workers to hand their current jobs back; without the wait a job would stay
 // claimed until its lease runs out (45+ minutes for the podcast, 35 for a
@@ -200,6 +222,8 @@ type app struct {
 	// researchWorker is nil with RESEARCH_ENABLED off: requests stay queued
 	// until the feature is switched on again.
 	researchWorker *research.Worker
+	// report is nil without REPORT_AT: the feed then posts each story.
+	report *report.Reporter
 	// bot is nil when TELEGRAM_CHAT_ID is not numeric.
 	bot *bot.Service
 	web http.Handler
@@ -244,9 +268,13 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 		logger.Warn("research: no button under feed posts, the bot listener cannot run", "chat", cfg.TelegramChatID)
 	}
 	a.publisher = telegram.NewClientWithOptions(cfg.TelegramToken, cfg.TelegramChatID, cfg.SiteBaseURL, cfg.TelegramIVRHash,
-		append([]telegram.Option{telegram.WithResearchButton(buttons)}, tgOpts...)...)
+		append([]telegram.Option{telegram.WithResearchButton(buttons), telegram.WithReportItems(st.ReportItems)}, tgOpts...)...)
 
 	a.orch = orchestrator.New(sources, contentFetcher, summarizer, a.publisher, st, cfg.TopN, logger)
+	if len(cfg.ReportTimes) > 0 {
+		a.orch.QueueForReport()
+		a.report = report.New(st, a.publisher, cfg.DigestLocation, logger)
+	}
 
 	if cfg.PodcastEnabled {
 		a.podcast = newPodcastWorker(cfg, st, judge, a.publisher, logger)
@@ -340,6 +368,11 @@ func (a *app) start(ctx context.Context) (wait func()) {
 	if a.cfg.DigestEnabled {
 		go runDigestLoop(ctx, a.digest, a.store, a.cfg, a.logger)
 		a.logger.Info("digest scheduled", "at", a.cfg.DigestTimes, "tz", a.cfg.DigestLocation.String())
+	}
+
+	if a.report != nil {
+		go runReportLoop(ctx, a.report, a.cfg, a.logger)
+		a.logger.Info("feed report scheduled", "at", a.cfg.ReportTimes, "tz", a.cfg.DigestLocation.String())
 	}
 
 	if a.bot != nil {

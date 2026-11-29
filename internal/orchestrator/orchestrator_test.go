@@ -115,3 +115,20 @@ func TestRunPauseEndsOnShutdown(t *testing.T) {
 		t.Errorf("marked %d stories, want 1", len(st.marked))
 	}
 }
+
+// With the feed report on, a new story is stored awaiting it and not posted.
+func TestRunQueuesForReport(t *testing.T) {
+	stories := []domain.Story{{SourceName: "hn", ExternalID: "1", Title: "One"}}
+	pub := fakePublisher{errs: map[string]error{"1": errors.New("must not be posted")}}
+	st := &fakeStore{}
+	o := New([]source.NewsSource{fakeSource{stories}}, fakeFetcher{}, fakeSummarizer{}, pub, st, 10,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	o.QueueForReport()
+
+	if err := o.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(st.marked) != 1 || !st.marked[0].AwaitingReport || st.marked[0].TelegramMsgID != 0 {
+		t.Fatalf("marked = %+v", st.marked)
+	}
+}
