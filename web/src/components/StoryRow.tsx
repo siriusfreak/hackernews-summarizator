@@ -1,19 +1,19 @@
 import { Link } from 'react-router-dom';
 import type { Story } from '../api';
 import { formatDateTime, formatNumber, machineDate, plural } from '../lib/format';
-import { storyPath } from '../lib/links';
+import { discussionPlace, storyPath } from '../lib/links';
 import { TagLinks } from './Tags';
 
 export function StoryMeta({ story }: { story: Story }) {
-  // Ссылку, присланную боту в канал, на Hacker News не обсуждали: ни баллов,
-  // ни комментариев у неё нет, и «0 баллов · 0 комментариев» читалось бы как
-  // провал.
-  const fromHN = Boolean(story.discussUrl);
+  // Ссылку, присланную боту, пост блога или релиз нигде не обсуждали: ни
+  // баллов, ни комментариев у них нет, и «0 баллов · 0 комментариев»
+  // читалось бы как провал.
+  const place = story.discussUrl ? discussionPlace(story.source) : undefined;
   return (
     <p className="story-meta">
-      {fromHN && (
+      {place && (
         <>
-          <span title="Рейтинг на Hacker News">
+          <span title={`Рейтинг на ${place}`}>
             {formatNumber(story.score)} {plural(story.score, 'балл', 'балла', 'баллов')}
           </span>
           <span aria-hidden="true" className="dot">

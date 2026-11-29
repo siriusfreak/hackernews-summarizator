@@ -161,3 +161,32 @@ func TestRuPlural(t *testing.T) {
 		}
 	}
 }
+
+func TestReportItemNamesEveryPlace(t *testing.T) {
+	c := NewClientWithOptions(testToken, "@x", "https://digest.example", "",
+		WithSourceLabels(map[string]string{"hackernews": "HN", "lobsters": "Lobsters", "simonw": "Simon Willison"}))
+	multi := domain.Summary{StoryID: "1", SourceName: "hackernews", Title: "T", ArticleURL: "https://a",
+		DiscussURL: "https://hn/1", Text: "Идея.", ReportPos: 3, Resurfaced: true,
+		Discussions: []domain.Discussion{{Source: "lobsters", URL: "https://lobste.rs/s/x"}, {Source: "simonw"}}}
+	got := c.reportItem(multi)
+	want := `<b>3.</b> 🔁 <a href="https://digest.example/stories/hackernews/1">T</a>` + "\nИдея.\n" +
+		`<a href="https://a">статья</a> · <a href="https://hn/1">HN</a> · <a href="https://lobste.rs/s/x">Lobsters</a>`
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	blog := domain.Summary{StoryID: "2", SourceName: "simonw", Title: "Post", ArticleURL: "https://s", ReportPos: 1}
+	if got := c.reportItem(blog); !strings.HasSuffix(got, `<a href="https://s">статья</a> · <i>Simon Willison</i>`) {
+		t.Errorf("a blog post does not name its author:\n%s", got)
+	}
+}
+
+func TestReportTextSectionHeadings(t *testing.T) {
+	c := NewClientWithOptions(testToken, "@x", "", "")
+	text := c.reportText("H", []domain.Summary{
+		{Title: "a", Section: "multi", ReportPos: 1}, {Title: "b", Section: "multi", ReportPos: 2},
+		{Title: "c", Section: "blogs", ReportPos: 3},
+	}, false)
+	if strings.Count(text, "🔥") != 1 || !strings.Contains(text, "<b>✍️ Блоги</b>\n\n<b>3.</b> c") {
+		t.Errorf("text:\n%s", text)
+	}
+}

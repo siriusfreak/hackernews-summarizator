@@ -6,11 +6,13 @@ import (
 	"html"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf16"
 
 	"hackernews-summarizator/internal/domain"
+	"hackernews-summarizator/internal/source"
 )
 
 // The feed report: one post listing the stories summarized since the last
@@ -83,15 +85,13 @@ func (c *Client) PublishReport(ctx context.Context, header string, stories []dom
 func (c *Client) reportChunks(header string, stories []domain.Summary) [][]domain.Summary {
 	var chunks [][]domain.Summary
 	var cur []domain.Summary
-	size := visibleLen(header)
 	for _, s := range stories {
-		n := visibleLen(c.reportItem(s)) + 2
-		if len(cur) > 0 && size+n > maxReportText {
+		next := append(slices.Clone(cur), s)
+		if len(cur) > 0 && visibleLen(c.reportText(header, next, len(chunks) > 0)) > maxReportText {
 			chunks = append(chunks, cur)
-			cur, size = nil, visibleLen(header)
+			next = []domain.Summary{s}
 		}
-		cur = append(cur, s)
-		size += n
+		cur = next
 	}
 	if len(cur) > 0 {
 		chunks = append(chunks, cur)
@@ -99,25 +99,40 @@ func (c *Client) reportChunks(header string, stories []domain.Summary) [][]domai
 	return chunks
 }
 
+// reportText is one post: the header, then the stories under their section
+// headings (repeated at the top of a continuation).
 func (c *Client) reportText(header string, stories []domain.Summary, continued bool) string {
 	parts := []string{header}
 	if continued {
 		parts[0] += " (продолжение)"
 	}
+	section := "\x00"
 	for _, s := range stories {
+		if s.Section != section {
+			section = s.Section
+			if t := source.SectionTitles[section]; t != "" {
+				parts = append(parts, "<b>"+escapeHTML(t)+"</b>")
+			}
+		}
 		parts = append(parts, c.reportItem(s))
 	}
 	return strings.Join(parts, "\n\n")
 }
 
 // reportItem renders one story: its number and headline (a link to its page
-// on the site), the main idea, and the article and discussion links.
+// on the site), the main idea, the article, and every place it is
+// discussed, named after its source. A story with no discussion page (a
+// blog post, a release) names its source instead.
 func (c *Client) reportItem(s domain.Summary) string {
 	title := escapeHTML(s.Title)
 	if page := c.storyPage(s); page != "" {
 		title = fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(page), title)
 	}
-	out := fmt.Sprintf("<b>%d.</b> %s", s.ReportPos, title)
+	mark := ""
+	if s.Resurfaced {
+		mark = "🔁 "
+	}
+	out := fmt.Sprintf("<b>%d.</b> %s%s", s.ReportPos, mark, title)
 	if idea := teaserN(s.Text, reportTeaserRunes); idea != "" {
 		out += "\n" + escapeHTML(idea)
 	}
@@ -125,13 +140,42 @@ func (c *Client) reportItem(s domain.Summary) string {
 	if s.ArticleURL != "" {
 		links = append(links, fmt.Sprintf(`<a href="%s">статья</a>`, html.EscapeString(s.ArticleURL)))
 	}
-	if s.DiscussURL != "" {
-		links = append(links, fmt.Sprintf(`<a href="%s">обсуждение</a>`, html.EscapeString(s.DiscussURL)))
+	named := false
+	place := func(src, u string) {
+		if u == "" {
+			return
+		}
+		links = append(links, fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(u), escapeHTML(c.label(src))))
+		named = named || src == s.SourceName
+	}
+	place(s.SourceName, s.DiscussURL)
+	for _, d := range s.Discussions {
+		place(d.Source, d.URL)
+	}
+	if !named && s.SourceName != "" {
+		links = append(links, "<i>"+escapeHTML(c.label(s.SourceName))+"</i>")
 	}
 	if len(links) > 0 {
 		out += "\n" + strings.Join(links, " · ")
 	}
 	return out
+}
+
+// label is a source's name as the report shows it.
+func (c *Client) label(src string) string {
+	if l := c.sourceLabels[src]; l != "" {
+		return l
+	}
+	if src == "hackernews" {
+		return "обсуждение"
+	}
+	return src
+}
+
+// WithSourceLabels names the sources on the report's links ("HN",
+// "Lobsters", "Simon Willison").
+func WithSourceLabels(labels map[string]string) Option {
+	return func(c *Client) { c.sourceLabels = labels }
 }
 
 func (c *Client) storyPage(s domain.Summary) string {

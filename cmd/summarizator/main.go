@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,7 +27,12 @@ import (
 	"hackernews-summarizator/internal/report"
 	"hackernews-summarizator/internal/research"
 	"hackernews-summarizator/internal/source"
+	"hackernews-summarizator/internal/source/feed"
+	"hackernews-summarizator/internal/source/ghissues"
+	"hackernews-summarizator/internal/source/hfpapers"
 	"hackernews-summarizator/internal/source/hn"
+	"hackernews-summarizator/internal/source/lemmy"
+	"hackernews-summarizator/internal/source/lobsters"
 	"hackernews-summarizator/internal/store/postgres"
 	agent "hackernews-summarizator/internal/summarizer/agent"
 
@@ -235,8 +241,15 @@ type app struct {
 func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts ...telegram.Option) (*app, error) {
 	a := &app{cfg: cfg, store: st, logger: logger}
 
-	sources := []source.NewsSource{
-		hn.NewSource(logger),
+	sources, err := buildSources(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+	infos := map[string]source.Info{}
+	labels := map[string]string{}
+	for _, src := range sources {
+		i := source.InfoOf(src)
+		infos[i.Name], labels[i.Name] = i, i.Label
 	}
 
 	tavilyClient := tavily.NewClient(cfg.TavilyAPIKey, logger)
@@ -268,12 +281,12 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 		logger.Warn("research: no button under feed posts, the bot listener cannot run", "chat", cfg.TelegramChatID)
 	}
 	a.publisher = telegram.NewClientWithOptions(cfg.TelegramToken, cfg.TelegramChatID, cfg.SiteBaseURL, cfg.TelegramIVRHash,
-		append([]telegram.Option{telegram.WithResearchButton(buttons), telegram.WithReportItems(st.ReportItems)}, tgOpts...)...)
+		append([]telegram.Option{telegram.WithResearchButton(buttons), telegram.WithReportItems(st.ReportItems), telegram.WithSourceLabels(labels)}, tgOpts...)...)
 
 	a.orch = orchestrator.New(sources, contentFetcher, summarizer, a.publisher, st, cfg.TopN, logger)
 	if len(cfg.ReportTimes) > 0 {
 		a.orch.QueueForReport()
-		a.report = report.New(st, a.publisher, cfg.DigestLocation, logger)
+		a.report = report.New(st, a.publisher, cfg.DigestLocation, infos, logger)
 	}
 
 	if cfg.PodcastEnabled {
@@ -328,6 +341,63 @@ func build(cfg *config.Config, st *postgres.Store, logger *slog.Logger, tgOpts .
 		logger.Warn("bot listener disabled", "err", err)
 	}
 	return a, nil
+}
+
+// buildSources makes the sources SOURCES names, in its order. A feed list
+// that does not load is an error: a typo in it must not silently drop
+// every feed.
+func buildSources(cfg *config.Config, logger *slog.Logger) ([]source.NewsSource, error) {
+	var out []source.NewsSource
+	for _, name := range cfg.Sources {
+		switch name {
+		case "hackernews":
+			out = append(out, hn.NewSource(logger).WithMinPoints(cfg.HNMinPoints))
+		case "lobsters":
+			out = append(out, lobsters.New(cfg.LobstersMinScore))
+		case "hfpapers":
+			out = append(out, hfpapers.New(cfg.HFMinUpvotes))
+		case "lemmy":
+			cs, err := parseCommunities(cfg.LemmyCommunities)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, lemmy.New(cfg.LemmyInstance, cs))
+		case "net4people":
+			out = append(out, ghissues.New("net4people", "net4people", "net4people/bbs", cfg.GitHubToken))
+		case "feeds":
+			feeds, err := feed.Load(cfg.FeedsFile)
+			if err != nil {
+				return nil, err
+			}
+			for _, f := range feeds {
+				out = append(out, f)
+			}
+		}
+	}
+	names := make([]string, 0, len(out))
+	for _, s := range out {
+		names = append(names, s.Name())
+	}
+	logger.Info("sources", "count", len(out), "names", names)
+	return out, nil
+}
+
+// parseCommunities reads LEMMY_COMMUNITIES: "name@instance:minScore,...".
+func parseCommunities(raw string) ([]lemmy.Community, error) {
+	var out []lemmy.Community
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, min, ok := strings.Cut(part, ":")
+		n, err := strconv.Atoi(min)
+		if !ok || err != nil || !strings.Contains(name, "@") {
+			return nil, fmt.Errorf("LEMMY_COMMUNITIES: %q is not name@instance:minScore", part)
+		}
+		out = append(out, lemmy.Community{Name: name, MinScore: n})
+	}
+	return out, nil
 }
 
 // listenerCanRun reports whether bot.New will accept the chat id: the

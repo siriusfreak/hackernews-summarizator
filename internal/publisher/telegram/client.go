@@ -38,6 +38,8 @@ type Client struct {
 	researchButton bool
 	// reportItems tells report posts apart (WithReportItems).
 	reportItems ReportItemsFunc
+	// sourceLabels name the sources in the report (WithSourceLabels).
+	sourceLabels map[string]string
 }
 
 // Option adjusts a Client built by NewClientWithOptions.

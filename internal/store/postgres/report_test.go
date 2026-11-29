@@ -13,6 +13,7 @@ func queueStory(t *testing.T, st *Store, id string, score, comments int) {
 	t.Helper()
 	if err := st.MarkProcessed(context.Background(), domain.Summary{
 		StoryID: id, SourceName: "hackernews", Title: "Story " + id, Text: "TL;DR: " + id,
+		ArticleURL: "https://www.example.com/" + id + "/?utm_source=hn",
 		Score: score, NumComments: comments, GeneratedAt: time.Now(), AwaitingReport: true,
 	}); err != nil {
 		t.Fatalf("MarkProcessed %s: %v", id, err)
@@ -46,9 +47,14 @@ func TestReportQueue(t *testing.T) {
 	if len(claimed) != 3 || (len(got[0]) != 0 && len(got[1]) != 0) {
 		t.Fatalf("claims = %d + %d stories, want all three in one", len(got[0]), len(got[1]))
 	}
-	if claimed[0].StoryID != "c" || claimed[1].StoryID != "b" || claimed[0].Text != "TL;DR: c" {
-		t.Errorf("order = %s %s %s, want most discussed first", claimed[0].StoryID, claimed[1].StoryID, claimed[2].StoryID)
+	byID := map[string]domain.Summary{}
+	for _, c := range claimed {
+		byID[c.StoryID] = c
 	}
+	if byID["c"].Text != "TL;DR: c" || byID["b"].NumComments != 50 || byID["a"].Resurfaced {
+		t.Errorf("claimed = %+v", claimed)
+	}
+	claimed = []domain.Summary{byID["c"], byID["b"], byID["a"]}
 
 	// The post of the last one failed: it comes back, the others are posted.
 	if err := st.RequeueReport(ctx, claimed[2:]); err != nil {
@@ -82,5 +88,67 @@ func TestReportQueue(t *testing.T) {
 	s, err := st.StoryByID(ctx, "hackernews", "b")
 	if err != nil || s.TelegramMsgID != 555 {
 		t.Errorf("story b post = %d, %v; want 555 (its deep dive replies there)", s.TelegramMsgID, err)
+	}
+}
+
+func TestCrossSourceMerge(t *testing.T) {
+	st := openTestStore(t, testDB(t))
+	ctx := context.Background()
+	queueStory(t, st, "1", 300, 100)
+
+	src, id, ok, err := st.StoryByURL(ctx, "http://example.com/1?utm_medium=x")
+	if err != nil || !ok || src != "hackernews" || id != "1" {
+		t.Fatalf("StoryByURL = %s/%s %v %v", src, id, ok, err)
+	}
+	if _, _, ok, _ := st.StoryByURL(ctx, "https://example.com/2"); ok {
+		t.Error("an unknown article was found")
+	}
+
+	// Lobsters picks it up while it still waits for its report: recorded,
+	// not resurfaced (it is in the next report anyway).
+	lob := domain.Discussion{Source: "lobsters", ExternalID: "abc", URL: "https://lobste.rs/s/abc", Score: 40, NumComments: 9}
+	if res, err := st.AddDiscussion(ctx, src, id, lob); err != nil || res {
+		t.Fatalf("AddDiscussion = %v, %v", res, err)
+	}
+	if done, _ := st.IsProcessed(ctx, "lobsters", "abc"); !done {
+		t.Error("the merged post would be summarized again")
+	}
+	claimed, err := st.ClaimReport(ctx)
+	if err != nil || len(claimed) != 1 || len(claimed[0].Discussions) != 1 || claimed[0].Discussions[0] != lob {
+		t.Fatalf("claimed = %+v, %v", claimed, err)
+	}
+	claimed[0].ReportPos = 1
+	if err := st.SetReportPost(ctx, 700, claimed); err != nil {
+		t.Fatal(err)
+	}
+
+	// The same Lobsters post again changes nothing; Lemmy is a new place:
+	// the story is listed again, marked.
+	if res, _ := st.AddDiscussion(ctx, src, id, lob); res {
+		t.Error("a post already recorded resurfaced the story")
+	}
+	if res, err := st.AddDiscussion(ctx, src, id, domain.Discussion{Source: "lemmy", ExternalID: "9"}); err != nil || !res {
+		t.Fatalf("lemmy AddDiscussion = %v, %v; want resurfaced", res, err)
+	}
+	// So does a second HN post of the same link? No: HN is the story's own source.
+	if res, _ := st.AddDiscussion(ctx, src, id, domain.Discussion{Source: "hackernews", ExternalID: "2"}); res {
+		t.Error("a repost on the story's own source resurfaced it")
+	}
+	again, err := st.ClaimReport(ctx)
+	if err != nil || len(again) != 1 || !again[0].Resurfaced || len(again[0].Discussions) != 3 {
+		t.Fatalf("second claim = %+v, %v", again, err)
+	}
+	again[0].ReportPos = 4
+	if err := st.SetReportPost(ctx, 800, again); err != nil {
+		t.Fatal(err)
+	}
+	// Both posts keep it in their keyboards; its deep dive replies to the newer.
+	for _, msg := range []int64{700, 800} {
+		if items, _ := st.ReportItems(ctx, msg); len(items) != 1 {
+			t.Errorf("post %d items = %+v", msg, items)
+		}
+	}
+	if s, _ := st.StoryByID(ctx, src, id); s.TelegramMsgID != 800 {
+		t.Errorf("post = %d, want 800", s.TelegramMsgID)
 	}
 }

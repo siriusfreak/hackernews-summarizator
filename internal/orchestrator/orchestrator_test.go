@@ -132,3 +132,78 @@ func TestRunQueuesForReport(t *testing.T) {
 		t.Fatalf("marked = %+v", st.marked)
 	}
 }
+
+// mergingStore knows one article already: a post of it from another source
+// becomes its discussion, not a second summary.
+type mergingStore struct {
+	fakeStore
+	added []domain.Discussion
+}
+
+func (m *mergingStore) StoryByURL(_ context.Context, u string) (string, string, bool, error) {
+	if u == "https://known.example/a" {
+		return "hackernews", "1", true, nil
+	}
+	return "", "", false, nil
+}
+func (m *mergingStore) AddDiscussion(_ context.Context, src, id string, d domain.Discussion) (bool, error) {
+	m.added = append(m.added, d)
+	return true, nil
+}
+
+type countingFetcher struct{ stories []domain.Story }
+
+func (c *countingFetcher) Fetch(_ context.Context, s domain.Story) (domain.FetchedContent, error) {
+	c.stories = append(c.stories, s)
+	return domain.FetchedContent{ArticleText: "text"}, nil
+}
+
+func TestRunMergesAndSkipsComments(t *testing.T) {
+	stories := []domain.Story{
+		{SourceName: "lobsters", ExternalID: "x", URL: "https://known.example/a", DiscussURL: "https://lobste.rs/s/x", Score: 40},
+		{SourceName: "lobsters", ExternalID: "y", URL: "https://new.example/b", DiscussURL: "https://lobste.rs/s/y", SkipComments: true},
+	}
+	st := &mergingStore{}
+	f := &countingFetcher{}
+	o := New([]source.NewsSource{fakeSource{stories}}, f, fakeSummarizer{}, fakePublisher{}, st, 10,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	o.QueueForReport()
+	if err := o.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.added) != 1 || st.added[0].Source != "lobsters" || st.added[0].URL != "https://lobste.rs/s/x" || st.added[0].Score != 40 {
+		t.Errorf("added = %+v", st.added)
+	}
+	if len(st.marked) != 1 || st.marked[0].StoryID != "y" {
+		t.Errorf("marked = %+v, want only the new article", st.marked)
+	}
+	if len(f.stories) != 1 || f.stories[0].DiscussURL != "" {
+		t.Errorf("fetched = %+v; a SkipComments story must be fetched without its discussion", f.stories)
+	}
+}
+
+type slowSource struct {
+	fakeSource
+	calls *int
+}
+
+func (s slowSource) Info() source.Info { return source.Info{Name: "slow", Interval: time.Hour} }
+func (s slowSource) TopStories(context.Context, int) ([]domain.Story, error) {
+	*s.calls++
+	return nil, nil
+}
+
+func TestRunHonoursSourceInterval(t *testing.T) {
+	calls := 0
+	o := New([]source.NewsSource{slowSource{calls: &calls}}, fakeFetcher{}, fakeSummarizer{}, fakePublisher{}, &fakeStore{}, 10,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	o.now = func() time.Time { return now }
+	for _, step := range []time.Duration{0, 10 * time.Minute, 55 * time.Minute} {
+		now = now.Add(step)
+		_ = o.Run(context.Background())
+	}
+	if calls != 2 {
+		t.Errorf("polls = %d, want 2 (at 12:00 and 13:05)", calls)
+	}
+}

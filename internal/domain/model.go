@@ -14,6 +14,18 @@ type Story struct {
 	Score       int
 	NumComments int
 	PostedAt    time.Time
+	// SkipComments keeps the discussion page out of the fetch: the source
+	// asks not to be scraped (Lobsters), or has no comments worth reading.
+	// DiscussURL is still linked.
+	SkipComments bool
+}
+
+// Discussion is one more place a stored story is discussed: the same
+// article posted to another source. The story itself is the first.
+type Discussion struct {
+	Source, ExternalID string
+	URL                string
+	Score, NumComments int
 }
 
 // SourceOnDemand is the source of the stories the bot summarizes from links
@@ -147,6 +159,15 @@ type Summary struct {
 	// ReportPos is the story's number in the feed report it went out in (1,
 	// 2, ...); 0 for a story posted on its own.
 	ReportPos int
+	// Discussions are the other sources that posted the same article
+	// (matched by canon.URL), for the report's links and ranking.
+	Discussions []Discussion
+	// Resurfaced is a story already listed in an earlier report, listed again
+	// because another source picked it up.
+	Resurfaced bool
+	// Section is the report section the story is listed under (set by the
+	// reporter).
+	Section string
 }
 
 // ReportItem is one numbered story of a feed report post, with its deep

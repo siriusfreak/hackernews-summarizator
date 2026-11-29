@@ -187,7 +187,7 @@ func (s *Server) metaFor(r *http.Request) pageMeta {
 				sources = append(sources, domain.RelatedLink{Title: "Оригинал статьи", URL: story.ArticleURL})
 			}
 			if story.DiscussURL != "" {
-				sources = append(sources, domain.RelatedLink{Title: "Обсуждение на Hacker News", URL: story.DiscussURL})
+				sources = append(sources, domain.RelatedLink{Title: discussionTitle(story.SourceName), URL: story.DiscussURL})
 			}
 			return pageMeta{
 				Title:       story.Title,
@@ -251,4 +251,19 @@ func (s *Server) siteBaseURL(r *http.Request) string {
 		scheme = "http"
 	}
 	return scheme + "://" + r.Host
+}
+
+// discussionTitle names a story's discussion link after where it is.
+func discussionTitle(source string) string {
+	switch source {
+	case "hackernews":
+		return "Обсуждение на Hacker News"
+	case "lobsters":
+		return "Обсуждение на Lobsters"
+	case "lemmy":
+		return "Обсуждение на Lemmy"
+	case "hfpapers":
+		return "Обсуждение на Hugging Face"
+	}
+	return "Обсуждение"
 }

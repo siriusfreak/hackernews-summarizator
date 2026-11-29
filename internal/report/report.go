@@ -12,6 +12,7 @@ import (
 
 	"hackernews-summarizator/internal/domain"
 	"hackernews-summarizator/internal/publisher/telegram"
+	"hackernews-summarizator/internal/source"
 )
 
 // Store is the report's queue (the Postgres store).
@@ -34,14 +35,18 @@ type Reporter struct {
 	store  Store
 	pub    Publisher
 	loc    *time.Location
+	infos  map[string]source.Info
 	logger *slog.Logger
 }
 
-func New(st Store, pub Publisher, loc *time.Location, logger *slog.Logger) *Reporter {
+// New builds the reporter; infos describe the sources by name, for the
+// sections and the ranking (an unknown source is a discussion source with
+// no reference score).
+func New(st Store, pub Publisher, loc *time.Location, infos map[string]source.Info, logger *slog.Logger) *Reporter {
 	if loc == nil {
 		loc = time.UTC
 	}
-	return &Reporter{store: st, pub: pub, loc: loc, logger: logger}
+	return &Reporter{store: st, pub: pub, loc: loc, infos: infos, logger: logger}
 }
 
 // Run posts one report of everything awaiting it, as of now. Nothing waiting
@@ -56,6 +61,7 @@ func (r *Reporter) Run(ctx context.Context, now time.Time) error {
 		r.logger.Info("report: nothing new, no post")
 		return nil
 	}
+	order(stories, r.infos)
 	posts, pubErr := r.pub.PublishReport(ctx, Header(now.In(r.loc), len(stories)), stories)
 
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
@@ -86,7 +92,7 @@ func (r *Reporter) Run(ctx context.Context, now time.Time) error {
 
 // Header is the report's first line: when, and how many stories.
 func Header(now time.Time, n int) string {
-	return fmt.Sprintf("<b>Hacker News · %d %s, %s</b>\n%d %s",
+	return fmt.Sprintf("<b>Что почитать · %d %s, %s</b>\n%d %s",
 		now.Day(), monthsGenitive[now.Month()-1], now.Format("15:04"),
 		n, telegram.RuPlural(n, "новая история", "новые истории", "новых историй"))
 }

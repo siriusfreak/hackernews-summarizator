@@ -66,7 +66,7 @@ func stories(ids ...string) []domain.Summary {
 var berlin, _ = time.LoadLocation("Europe/Berlin")
 
 func newReporter(st Store, pub Publisher) *Reporter {
-	return New(st, pub, berlin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return New(st, pub, berlin, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
 func TestRunPostsAndRecords(t *testing.T) {
@@ -78,7 +78,7 @@ func TestRunPostsAndRecords(t *testing.T) {
 	if len(st.posted) != 2 || len(st.requeued) != 0 {
 		t.Errorf("posted = %v, requeued = %v", st.posted, st.requeued)
 	}
-	if want := "<b>Hacker News · 29 ноября, 13:00</b>\n3 новые истории"; pub.header != want {
+	if want := "<b>Что почитать · 29 ноября, 13:00</b>\n3 новые истории"; pub.header != want {
 		t.Errorf("header = %q, want %q", pub.header, want)
 	}
 }

@@ -2,40 +2,169 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hackernews-summarizator/internal/canon"
 	"hackernews-summarizator/internal/domain"
 )
 
-// migrateReport adds the feed report's queue: a story summarized with
-// REPORT_AT set is stored awaiting_report and gets its post (tg_message_id)
-// and its number in it (report_pos) when the next report goes out. Existing
-// rows default to false: they were posted on their own.
+// resurfaceWindow is how old a story may be for another source's post of it
+// to list it in the next report again.
+const resurfaceWindow = "7 days"
+
+// migrateReport adds the feed report and the cross-source merge:
+//   - processed_stories.awaiting_report: summarized, not yet in a report;
+//   - processed_stories.canonical_url (canon.URL of the article): finds the
+//     same article posted to another source;
+//   - story_discussions: those other posts, each pointing at the story it
+//     was merged into, so it is neither summarized nor reported again;
+//   - report_entries: which story is number N of which report post, for the
+//     post's keyboard. A story listed again keeps its entry in the old post.
+//
+// Existing rows default to not awaiting: they were posted on their own.
 func migrateReport(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, q := range []string{
 		`ALTER TABLE processed_stories
 			ADD COLUMN IF NOT EXISTS awaiting_report BOOLEAN NOT NULL DEFAULT false,
-			ADD COLUMN IF NOT EXISTS report_pos      INTEGER`,
+			ADD COLUMN IF NOT EXISTS canonical_url   TEXT`,
 		`CREATE INDEX IF NOT EXISTS processed_stories_awaiting_report_idx
 			ON processed_stories (processed_at) WHERE awaiting_report`,
-		`CREATE INDEX IF NOT EXISTS processed_stories_tg_message_idx
-			ON processed_stories (tg_message_id) WHERE report_pos IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS processed_stories_canonical_url_idx
+			ON processed_stories (canonical_url) WHERE canonical_url IS NOT NULL`,
+		`CREATE TABLE IF NOT EXISTS story_discussions (
+			source_name       TEXT NOT NULL,
+			external_id       TEXT NOT NULL,
+			story_source      TEXT NOT NULL,
+			story_external_id TEXT NOT NULL,
+			title             TEXT NOT NULL DEFAULT '',
+			discuss_url       TEXT NOT NULL DEFAULT '',
+			score             INTEGER NOT NULL DEFAULT 0,
+			num_comments      INTEGER NOT NULL DEFAULT 0,
+			created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (source_name, external_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS story_discussions_story_idx
+			ON story_discussions (story_source, story_external_id)`,
+		`CREATE TABLE IF NOT EXISTS report_entries (
+			message_id  BIGINT  NOT NULL,
+			pos         INTEGER NOT NULL,
+			source_name TEXT    NOT NULL,
+			external_id TEXT    NOT NULL,
+			created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (message_id, pos)
+		)`,
+		`CREATE INDEX IF NOT EXISTS report_entries_story_idx ON report_entries (source_name, external_id)`,
 	} {
 		if _, err := pool.Exec(ctx, q); err != nil {
 			return fmt.Errorf("migrate report: %w", err)
 		}
 	}
+	return backfillCanonical(ctx, pool)
+}
+
+// backfillCanonical keys the stories stored before canonical_url, so a
+// story posted elsewhere after the upgrade still finds them. Rows with no
+// article get ” and are not read again.
+func backfillCanonical(ctx context.Context, pool *pgxpool.Pool) error {
+	rows, err := pool.Query(ctx,
+		`SELECT source_name, external_id, COALESCE(article_url, '') FROM processed_stories WHERE canonical_url IS NULL`)
+	if err != nil {
+		return fmt.Errorf("backfill canonical urls: %w", err)
+	}
+	batch := &pgx.Batch{}
+	for rows.Next() {
+		var src, id, u string
+		if err := rows.Scan(&src, &id, &u); err != nil {
+			rows.Close()
+			return fmt.Errorf("backfill canonical urls: %w", err)
+		}
+		batch.Queue(`UPDATE processed_stories SET canonical_url = $3 WHERE source_name = $1 AND external_id = $2`,
+			src, id, canon.URL(u))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("backfill canonical urls: %w", err)
+	}
+	if batch.Len() == 0 {
+		return nil
+	}
+	if err := pool.SendBatch(ctx, batch).Close(); err != nil {
+		return fmt.Errorf("backfill canonical urls: %w", err)
+	}
 	return nil
+}
+
+// StoryByURL finds the stored feed story of an article by its link, matched
+// as canon.URL: the first source that posted it. ok is false for a link with
+// no key or one nobody posted yet. Links summarized on demand do not count.
+func (s *Store) StoryByURL(ctx context.Context, articleURL string) (source, externalID string, ok bool, err error) {
+	key := canon.URL(articleURL)
+	if key == "" {
+		return "", "", false, nil
+	}
+	err = s.pool.QueryRow(ctx,
+		`SELECT source_name, external_id FROM processed_stories
+		  WHERE canonical_url = $1 AND source_name <> $2
+		  ORDER BY processed_at ASC LIMIT 1`, key, domain.SourceOnDemand).Scan(&source, &externalID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, fmt.Errorf("story by url %q: %w", key, err)
+	}
+	return source, externalID, true, nil
+}
+
+// AddDiscussion records post d of another source as a discussion of the
+// stored story (source, externalID). The first post from a source the story
+// has no discussion from yet lists the story in the next report again
+// (resurfaced=true) when the story is newer than resurfaceWindow and not
+// awaiting a report anyway: a story picked up in two places is worth a
+// second look. A post already recorded changes nothing.
+func (s *Store) AddDiscussion(ctx context.Context, source, externalID string, d domain.Discussion) (resurfaced bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	var newSource bool
+	if err := tx.QueryRow(ctx,
+		`SELECT $1::text <> $2::text AND NOT EXISTS (SELECT 1 FROM story_discussions
+		                     WHERE story_source = $2 AND story_external_id = $3 AND source_name = $1)`,
+		d.Source, source, externalID).Scan(&newSource); err != nil {
+		return false, fmt.Errorf("add discussion: %w", err)
+	}
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO story_discussions (source_name, external_id, story_source, story_external_id, discuss_url, score, num_comments)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (source_name, external_id) DO NOTHING`,
+		d.Source, d.ExternalID, source, externalID, d.URL, d.Score, d.NumComments)
+	if err != nil {
+		return false, fmt.Errorf("add discussion: %w", err)
+	}
+	if tag.RowsAffected() == 1 && newSource {
+		tag, err := tx.Exec(ctx,
+			`UPDATE processed_stories SET awaiting_report = true
+			  WHERE source_name = $1 AND external_id = $2 AND NOT awaiting_report
+			    AND processed_at > NOW() - INTERVAL '`+resurfaceWindow+`'`, source, externalID)
+		if err != nil {
+			return false, fmt.Errorf("add discussion: %w", err)
+		}
+		resurfaced = tag.RowsAffected() == 1
+	}
+	return resurfaced, tx.Commit(ctx)
 }
 
 // ClaimReport takes every story awaiting the report, atomically: of two
 // replicas firing at the same minute (a rolling update) only one gets them.
-// The stories come back most discussed first, the order the report lists
-// them in. A claimed story that is never posted must be handed back with
-// RequeueReport; one lost to a crash in between stays on the site only.
+// Each comes with its other discussions, and Resurfaced when an earlier
+// report listed it. The order is the reporter's to choose. A claimed story
+// that is never posted must be handed back with RequeueReport; one lost to a
+// crash in between stays on the site only.
 func (s *Store) ClaimReport(ctx context.Context) ([]domain.Summary, error) {
 	rows, err := s.pool.Query(ctx,
 		`WITH claimed AS (
@@ -46,21 +175,51 @@ func (s *Store) ClaimReport(ctx context.Context) ([]domain.Summary, error) {
 		   RETURNING p.source_name, p.external_id, p.title, p.article_url, p.discuss_url,
 		             p.summary, p.score, p.num_comments, p.tags, p.processed_at
 		 )
-		 SELECT * FROM claimed ORDER BY (num_comments * 2 + score) DESC, processed_at ASC`)
+		 SELECT c.*, EXISTS (SELECT 1 FROM report_entries r
+		                      WHERE r.source_name = c.source_name AND r.external_id = c.external_id)
+		   FROM claimed c ORDER BY c.processed_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("claim report: %w", err)
 	}
-	defer rows.Close()
 	var out []domain.Summary
 	for rows.Next() {
 		var m domain.Summary
 		var title, articleURL, discussURL, summary *string
 		if err := rows.Scan(&m.SourceName, &m.StoryID, &title, &articleURL, &discussURL,
-			&summary, &m.Score, &m.NumComments, &m.Tags, &m.GeneratedAt); err != nil {
+			&summary, &m.Score, &m.NumComments, &m.Tags, &m.GeneratedAt, &m.Resurfaced); err != nil {
+			rows.Close()
 			return nil, fmt.Errorf("claim report: %w", err)
 		}
 		m.Title, m.ArticleURL, m.DiscussURL, m.Text = deref(title), deref(articleURL), deref(discussURL), deref(summary)
 		out = append(out, m)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("claim report: %w", err)
+	}
+	for i := range out {
+		if out[i].Discussions, err = s.discussions(ctx, out[i].SourceName, out[i].StoryID); err != nil {
+			return out, err // claimed: the caller requeues them
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) discussions(ctx context.Context, source, externalID string) ([]domain.Discussion, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT source_name, external_id, discuss_url, score, num_comments FROM story_discussions
+		  WHERE story_source = $1 AND story_external_id = $2 ORDER BY created_at`, source, externalID)
+	if err != nil {
+		return nil, fmt.Errorf("discussions of %s/%s: %w", source, externalID, err)
+	}
+	defer rows.Close()
+	var out []domain.Discussion
+	for rows.Next() {
+		var d domain.Discussion
+		if err := rows.Scan(&d.Source, &d.ExternalID, &d.URL, &d.Score, &d.NumComments); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
 	}
 	return out, rows.Err()
 }
@@ -73,8 +232,7 @@ func (s *Store) RequeueReport(ctx context.Context, stories []domain.Summary) err
 	}
 	batch := &pgx.Batch{}
 	for _, m := range stories {
-		batch.Queue(`UPDATE processed_stories SET awaiting_report = true
-		              WHERE source_name = $1 AND external_id = $2 AND tg_message_id IS NULL`,
+		batch.Queue(`UPDATE processed_stories SET awaiting_report = true WHERE source_name = $1 AND external_id = $2`,
 			m.SourceName, m.StoryID)
 	}
 	if err := s.pool.SendBatch(ctx, batch).Close(); err != nil {
@@ -84,14 +242,15 @@ func (s *Store) RequeueReport(ctx context.Context, stories []domain.Summary) err
 }
 
 // SetReportPost records the report post the stories went out in and their
-// numbers in it (ReportPos): a deep dive replies to that post and rebuilds
-// its keyboard from ReportItems.
+// numbers in it (ReportPos). The post becomes the story's channel post: its
+// deep dive replies there.
 func (s *Store) SetReportPost(ctx context.Context, messageID int64, stories []domain.Summary) error {
 	batch := &pgx.Batch{}
 	for _, m := range stories {
-		batch.Queue(`UPDATE processed_stories SET tg_message_id = $3, report_pos = $4, awaiting_report = false
-		              WHERE source_name = $1 AND external_id = $2`,
-			m.SourceName, m.StoryID, messageID, m.ReportPos)
+		batch.Queue(`INSERT INTO report_entries (message_id, pos, source_name, external_id) VALUES ($1, $2, $3, $4)
+		             ON CONFLICT (message_id, pos) DO NOTHING`, messageID, m.ReportPos, m.SourceName, m.StoryID)
+		batch.Queue(`UPDATE processed_stories SET tg_message_id = $3 WHERE source_name = $1 AND external_id = $2`,
+			m.SourceName, m.StoryID, messageID)
 	}
 	if err := s.pool.SendBatch(ctx, batch).Close(); err != nil {
 		return fmt.Errorf("set report post %d: %w", messageID, err)
@@ -104,12 +263,12 @@ func (s *Store) SetReportPost(ctx context.Context, messageID int64, stories []do
 // (a story posted on its own, a digest).
 func (s *Store) ReportItems(ctx context.Context, messageID int64) ([]domain.ReportItem, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT p.report_pos, p.source_name, p.external_id, COALESCE(d.slug, '')
-		   FROM processed_stories p
-		   LEFT JOIN digests d ON d.kind = $2 AND d.story_source = p.source_name
-		                      AND d.story_external_id = p.external_id
-		  WHERE p.tg_message_id = $1 AND p.report_pos IS NOT NULL
-		  ORDER BY p.report_pos`, messageID, domain.DigestStory)
+		`SELECT r.pos, r.source_name, r.external_id, COALESCE(d.slug, '')
+		   FROM report_entries r
+		   LEFT JOIN digests d ON d.kind = $2 AND d.story_source = r.source_name
+		                      AND d.story_external_id = r.external_id
+		  WHERE r.message_id = $1
+		  ORDER BY r.pos`, messageID, domain.DigestStory)
 	if err != nil {
 		return nil, fmt.Errorf("report items of %d: %w", messageID, err)
 	}

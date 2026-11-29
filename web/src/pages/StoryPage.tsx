@@ -5,7 +5,7 @@ import { ResearchBlock } from '../components/ResearchBlock';
 import { ErrorState, Loading } from '../components/States';
 import { StoryMeta } from '../components/StoryRow';
 import { TagLinks } from '../components/Tags';
-import { storiesPath, safeExternalUrl } from '../lib/links';
+import { discussionPlace, storiesPath, safeExternalUrl } from '../lib/links';
 import { useAsync } from '../lib/useAsync';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { NotFoundPage } from './NotFoundPage';
@@ -62,7 +62,7 @@ export function StoryPage() {
             href={safeExternalUrl(data.discussUrl)}
             rel="noreferrer"
           >
-            Обсуждение на Hacker News ↗
+            {discussionPlace(data.source) ? `Обсуждение на ${discussionPlace(data.source)}` : 'Обсуждение'} ↗
           </a>
         )}
       </p>

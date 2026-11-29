@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"hackernews-summarizator/internal/domain"
 	"hackernews-summarizator/internal/fetcher"
 	"hackernews-summarizator/internal/publisher"
 	"hackernews-summarizator/internal/source"
@@ -28,6 +29,17 @@ type Orchestrator struct {
 	// queue stores new stories for the feed report instead of posting each
 	// (QueueForReport).
 	queue bool
+	// lastPoll is when each source was last asked, for its Info().Interval.
+	lastPoll map[string]time.Time
+	now      func() time.Time
+}
+
+// Merger finds a story another source already brought and records the new
+// post as one more discussion of it (the Postgres store). A store without
+// it summarizes every post on its own.
+type Merger interface {
+	StoryByURL(ctx context.Context, articleURL string) (source, externalID string, ok bool, err error)
+	AddDiscussion(ctx context.Context, source, externalID string, d domain.Discussion) (resurfaced bool, err error)
 }
 
 // QueueForReport makes Run store each new story awaiting the feed report
@@ -52,11 +64,48 @@ func New(
 		topN:       topN,
 		logger:     logger,
 		pause:      pauseBetweenPosts,
+		lastPoll:   map[string]time.Time{},
+		now:        time.Now,
 	}
+}
+
+// merge records story as one more discussion of the stored story with the
+// same article, when there is one: the article is summarized once, and the
+// report shows every place that discusses it. false = no such story (or no
+// Merger, or a lookup error: summarizing twice beats losing the post).
+func (o *Orchestrator) merge(ctx context.Context, story domain.Story) bool {
+	m, ok := o.store.(Merger)
+	if !ok || story.URL == "" {
+		return false
+	}
+	src, id, found, err := m.StoryByURL(ctx, story.URL)
+	if err != nil {
+		o.logger.Warn("merge: lookup failed, summarizing on its own", "story", story.ExternalID, "err", err)
+		return false
+	}
+	if !found {
+		return false
+	}
+	resurfaced, err := m.AddDiscussion(ctx, src, id, domain.Discussion{
+		Source: story.SourceName, ExternalID: story.ExternalID, URL: story.DiscussURL,
+		Score: story.Score, NumComments: story.NumComments,
+	})
+	if err != nil {
+		o.logger.Warn("merge: could not record the discussion, summarizing on its own", "story", story.ExternalID, "err", err)
+		return false
+	}
+	o.logger.Info("story merged into one from another source", "source", story.SourceName, "id", story.ExternalID,
+		"into", src+"/"+id, "title", story.Title, "resurfaced", resurfaced)
+	return true
 }
 
 func (o *Orchestrator) Run(ctx context.Context) error {
 	for _, src := range o.sources {
+		info := source.InfoOf(src)
+		if last, ok := o.lastPoll[info.Name]; ok && info.Interval > 0 && o.now().Sub(last) < info.Interval {
+			continue
+		}
+		o.lastPoll[info.Name] = o.now()
 		stories, err := src.TopStories(ctx, o.topN)
 		if err != nil {
 			o.logger.Error("failed to fetch stories", "source", src.Name(), "err", err)
@@ -80,9 +129,17 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 				continue
 			}
 
-			o.logger.Info("processing story", "id", story.ExternalID, "title", story.Title)
+			if merged := o.merge(ctx, story); merged {
+				continue
+			}
 
-			content, err := o.fetcher.Fetch(ctx, story)
+			o.logger.Info("processing story", "source", story.SourceName, "id", story.ExternalID, "title", story.Title)
+
+			fetch := story
+			if story.SkipComments {
+				fetch.DiscussURL = ""
+			}
+			content, err := o.fetcher.Fetch(ctx, fetch)
 			if err != nil {
 				o.logger.Error("fetch content failed", "story", story.ExternalID, "err", err)
 				continue

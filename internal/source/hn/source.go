@@ -9,11 +9,16 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"hackernews-summarizator/internal/domain"
+	"hackernews-summarizator/internal/source"
 )
 
 type Source struct {
 	client *Client
 	logger *slog.Logger
+	// minPoints > 0 takes the stories of the last day with that many points
+	// (Algolia) instead of the top n of the front page; the front page is
+	// still read when Algolia fails.
+	minPoints int
 }
 
 func NewSource(logger *slog.Logger) *Source {
@@ -23,11 +28,33 @@ func NewSource(logger *slog.Logger) *Source {
 	}
 }
 
+// WithMinPoints switches the source to "at least minPoints in the last day".
+func (s *Source) WithMinPoints(minPoints int) *Source {
+	s.minPoints = minPoints
+	return s
+}
+
 func (s *Source) Name() string {
 	return "hackernews"
 }
 
+// Info: a story worth reading on HN has a few hundred points.
+func (s *Source) Info() source.Info {
+	return source.Info{Name: "hackernews", Label: "HN", Section: source.SectionDiscussed, Ref: 400}
+}
+
 func (s *Source) TopStories(ctx context.Context, n int) ([]domain.Story, error) {
+	if s.minPoints > 0 {
+		stories, err := s.popular(ctx, s.minPoints)
+		if err == nil {
+			return stories, nil
+		}
+		s.logger.Warn("hn: algolia failed, reading the front page", "err", err)
+	}
+	return s.front(ctx, n)
+}
+
+func (s *Source) front(ctx context.Context, n int) ([]domain.Story, error) {
 	ids, err := s.client.TopStoryIDs(ctx)
 	if err != nil {
 		return nil, err

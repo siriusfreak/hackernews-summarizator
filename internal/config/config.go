@@ -86,7 +86,23 @@ type Config struct {
 	// ReportTimes are the "HH:MM" times (in DigestLocation) of the feed
 	// report: one channel post listing the stories summarized since the last
 	// one. Empty (REPORT_AT unset) keeps a post per story as it comes.
-	ReportTimes     []string
+	ReportTimes []string
+
+	// Sources are the source groups the feed reads (SOURCES, comma-separated):
+	// hackernews, lobsters, hfpapers, lemmy, net4people, feeds. Default
+	// hackernews alone.
+	Sources []string
+	// HNMinPoints > 0 reads Hacker News as "stories of the last day with that
+	// many points" (Algolia) instead of the top TOP_N of the front page.
+	HNMinPoints      int
+	LobstersMinScore int
+	HFMinUpvotes     int
+	// LemmyCommunities is "name@instance:minScore,..." read through
+	// LemmyInstance.
+	LemmyCommunities string
+	LemmyInstance    string
+	// FeedsFile replaces the built-in feed list (internal/source/feed/feeds.json).
+	FeedsFile       string
 	TelegraphToken  string
 	TelegraphAuthor string
 
@@ -142,6 +158,57 @@ type Config struct {
 }
 
 // ParseHHMM parses a "HH:MM" clock time.
+// KnownSources are the values SOURCES may list.
+var KnownSources = []string{"hackernews", "lobsters", "hfpapers", "lemmy", "net4people", "feeds"}
+
+func parseSources(cfg *Config) error {
+	raw := os.Getenv("SOURCES")
+	if strings.TrimSpace(raw) == "" {
+		raw = "hackernews"
+	}
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !slices.Contains(KnownSources, s) {
+			return fmt.Errorf("SOURCES: unknown source %q (known: %s)", s, strings.Join(KnownSources, ", "))
+		}
+		if !slices.Contains(cfg.Sources, s) {
+			cfg.Sources = append(cfg.Sources, s)
+		}
+	}
+	ints := []struct {
+		name string
+		dst  *int
+		def  int
+	}{
+		{"HN_MIN_POINTS", &cfg.HNMinPoints, 0},
+		{"LOBSTERS_MIN_SCORE", &cfg.LobstersMinScore, 25},
+		{"HF_MIN_UPVOTES", &cfg.HFMinUpvotes, 30},
+	}
+	for _, v := range ints {
+		*v.dst = v.def
+		if raw := os.Getenv(v.name); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid %s %q: want a whole number >= 0", v.name, raw)
+			}
+			*v.dst = n
+		}
+	}
+	cfg.LemmyInstance = os.Getenv("LEMMY_INSTANCE")
+	if cfg.LemmyInstance == "" {
+		cfg.LemmyInstance = "https://lemmy.world"
+	}
+	cfg.LemmyCommunities = os.Getenv("LEMMY_COMMUNITIES")
+	if cfg.LemmyCommunities == "" {
+		cfg.LemmyCommunities = "selfhosted@lemmy.world:100,localllama@sh.itjust.works:40,homeassistant@lemmy.world:50"
+	}
+	cfg.FeedsFile = os.Getenv("FEEDS_FILE")
+	return nil
+}
+
 // parseTimes splits a comma-separated list of "HH:MM" times; blank entries
 // are skipped, so "" is an empty list.
 func parseTimes(name, raw string) ([]string, error) {
@@ -362,6 +429,9 @@ func parse() (*Config, error) {
 		return nil, err
 	}
 	cfg.ReportTimes = reportTimes
+	if err := parseSources(cfg); err != nil {
+		return nil, err
+	}
 
 	tz := os.Getenv("DIGEST_TZ")
 	if tz == "" {

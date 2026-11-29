@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"hackernews-summarizator/internal/canon"
 	"hackernews-summarizator/internal/domain"
 	"hackernews-summarizator/internal/store"
 )
@@ -218,7 +219,8 @@ func migratePodcasts(ctx context.Context, pool *pgxpool.Pool) error {
 func (s *Store) IsProcessed(ctx context.Context, sourceName, externalID string) (bool, error) {
 	var exists bool
 	err := s.pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM processed_stories WHERE source_name = $1 AND external_id = $2)",
+		`SELECT EXISTS(SELECT 1 FROM processed_stories WHERE source_name = $1 AND external_id = $2)
+		     OR EXISTS(SELECT 1 FROM story_discussions WHERE source_name = $1 AND external_id = $2)`,
 		sourceName, externalID,
 	).Scan(&exists)
 	return exists, err
@@ -237,11 +239,11 @@ func (s *Store) MarkProcessed(ctx context.Context, summary domain.Summary) error
 		summary.Tags = []string{}
 	}
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO processed_stories (source_name, external_id, title, article_url, discuss_url, summary, processed_at, score, num_comments, tags, tg_message_id, awaiting_report)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULLIF($11::bigint, 0), $12)
+		`INSERT INTO processed_stories (source_name, external_id, title, article_url, discuss_url, summary, processed_at, score, num_comments, tags, tg_message_id, awaiting_report, canonical_url)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULLIF($11::bigint, 0), $12, NULLIF($13, ''))
 		 ON CONFLICT (source_name, external_id) DO NOTHING`,
 		summary.SourceName, summary.StoryID, summary.Title, summary.ArticleURL, summary.DiscussURL, summary.Text, summary.GeneratedAt,
-		summary.Score, summary.NumComments, summary.Tags, summary.TelegramMsgID, summary.AwaitingReport,
+		summary.Score, summary.NumComments, summary.Tags, summary.TelegramMsgID, summary.AwaitingReport, canon.URL(summary.ArticleURL),
 	)
 	return err
 }

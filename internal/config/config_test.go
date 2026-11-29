@@ -14,7 +14,7 @@ var configKeys = []string{
 	"NEBIUS_BASE_URL", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "DATABASE_URL", "SUMMARY_LANGUAGE",
 	"FETCH_INTERVAL", "TOP_N", "MAX_TOOL_CALLS", "TELEGRAPH_TOKEN", "TELEGRAPH_AUTHOR",
 	"SITE_BASE_URL", "TELEGRAM_IV_RHASH", "WEB_LISTEN_ADDR", "DIGEST_ENABLED", "REASONING_EFFORT",
-	"MODEL_MAX_TOKENS", "DIGEST_AT", "DIGEST_TZ", "REPORT_AT",
+	"MODEL_MAX_TOKENS", "DIGEST_AT", "DIGEST_TZ", "REPORT_AT", "SOURCES", "HN_MIN_POINTS", "LOBSTERS_MIN_SCORE", "HF_MIN_UPVOTES", "LEMMY_COMMUNITIES", "LEMMY_INSTANCE", "FEEDS_FILE",
 	"PODCAST_ENABLED", "TTS_PROFILE", "TTS_BASE_URL", "TTS_LANGUAGE", "WHISPER_BASE_URL", "WHISPER_MODEL",
 	"PODCAST_DIR", "PODCAST_VOICES", "PODCAST_HOSTS", "PODCAST_SHOW_NAME", "PODCAST_LOOKBACK",
 	"PODCAST_REASONING_EFFORT",
@@ -525,5 +525,30 @@ func TestReportAt(t *testing.T) {
 	setEnv(t, with(serviceSecrets, map[string]string{"DATABASE_URL": "postgres://x", "REPORT_AT": "9am"}))
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REPORT_AT") {
 		t.Errorf("err = %v, want a REPORT_AT error", err)
+	}
+}
+
+func TestSources(t *testing.T) {
+	base := with(serviceSecrets, map[string]string{"DATABASE_URL": "postgres://x"})
+	setEnv(t, base)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.Sources, ",") != "hackernews" || cfg.HNMinPoints != 0 || cfg.LobstersMinScore != 25 {
+		t.Errorf("defaults: %v %d %d", cfg.Sources, cfg.HNMinPoints, cfg.LobstersMinScore)
+	}
+	setEnv(t, with(base, map[string]string{"SOURCES": "hackernews, lobsters,feeds,lobsters", "HN_MIN_POINTS": "100"}))
+	if cfg, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.Sources, ",") != "hackernews,lobsters,feeds" || cfg.HNMinPoints != 100 {
+		t.Errorf("parsed: %v %d", cfg.Sources, cfg.HNMinPoints)
+	}
+	for _, bad := range []map[string]string{{"SOURCES": "reddit"}, {"HN_MIN_POINTS": "-1"}} {
+		setEnv(t, with(base, bad))
+		if _, err := Load(); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
 	}
 }
