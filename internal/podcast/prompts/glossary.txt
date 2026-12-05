@@ -1,0 +1,16 @@
+A Russian speech synthesizer that cannot read Latin letters will read a Russian-language tech review aloud. Below are the Latin-script items of that review. For each item give the ONE spoken form the whole episode will use, written the way Russian-speaking engineers say it.
+
+- Names of companies, products, projects and people go by sound, in Cyrillic, as separate capitalised words without hyphens: Muse → Мьюз, Golden Gate → Голден Гейт, openSUSE → Опен Сузе, NixOS → Никс О Эс, ChromeOS → Хром О Эс.
+- An acronym said as a word is written as that word: NASA → НАСА, SUSE → Сузе, DAWO → Даво.
+- An acronym spelled out uses the English letter names as separate capitalised words: IBM → Ай Би Эм, EFF → И Эф Эф. Never bare Cyrillic letters like «С У З Е» or «О С». OS inside a product name is «О Эс».
+- Names of plans, tiers and licences are names too: Pro → Про, Business Premium → Бизнес Премиум, Enterprise → Энтерпрайз.
+- Keep every digit exactly as it is.
+- If an item is a generic English word or a UI label that Russian speakers translate (System Settings, Full Disk Access, storage), or an acronym with a Russian equivalent (AI, UI, RAM, ML, QA), answer "-" for it.
+
+Answer ONLY with one line per item, in the same order, as "<item>|<spoken form>", for example:
+Muse|Мьюз
+Full Disk Access|-
+No other text.
+
+ITEMS:
+{{ITEMS}}

@@ -1,0 +1,19 @@
+{{HEADER}}
+
+SOURCE — INTRO OF THE REVIEW (the only facts you may use here):
+{{INTRO_TEXT}}
+{{NAMES}}
+
+THE EPISODE
+- Episode: {{EPISODE_LABEL}}.
+- Title of the written review (do not read it out, it may contain Latin letters and digits): {{ARTICLE_TITLE}}
+- Topics of the episode, in order:
+{{OUTLINE}}
+
+YOUR PART: the opening of the episode, before the first topic.
+1. A greets the listeners, names the show «{{SHOW_NAME}}» and the episode, and introduces herself and B by name, in one or two short turns. No pomp.
+2. {{OPENING_SETUP}}
+3. The last turn is B's: one short line that hands over to the first topic. It must not repeat the teaser.
+Length: {{TARGET_TURNS}} turns.
+
+{{RULES}}

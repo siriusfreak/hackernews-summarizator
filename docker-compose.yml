@@ -1,0 +1,60 @@
+# The service, its Postgres and (optionally) a local model server.
+#
+#   cp .env.example .env      # fill in the keys, pick a provider block
+#   docker compose up -d --build
+#   open http://localhost:8080
+#
+# A local model instead of an API: put the block of
+# deploy/providers/ollama.env into .env and add the profile:
+#   docker compose --profile ollama up -d --build
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: summarizator
+      POSTGRES_USER: summarizator
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-summarizator}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U summarizator -d summarizator"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  summarizator:
+    build: .
+    image: hn-digest:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://summarizator:${POSTGRES_PASSWORD:-summarizator}@postgres:5432/summarizator?sslmode=disable
+      PODCAST_DIR: /data/podcasts
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    volumes:
+      - podcasts:/data/podcasts
+    extra_hosts:
+      # Reach a model server on the host (vLLM, LM Studio) as host.docker.internal.
+      - "host.docker.internal:host-gateway"
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["ollama"]
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+    # GPU: uncomment on a host with the NVIDIA container toolkit.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+volumes:
+  pgdata:
+  podcasts:
+  ollama:

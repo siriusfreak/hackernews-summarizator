@@ -1,0 +1,22 @@
+{{HEADER}}
+
+SOURCE — THIS PART OF THE REVIEW (the only facts you may use):
+{{SECTION_TEXT}}
+{{NAMES}}
+
+THE EPISODE
+- Episode: {{EPISODE_LABEL}}.
+- Topics of the episode, in order:
+{{OUTLINE}}
+- The conversation so far ends like this. It was about the previous topic, which is now closed:
+{{PREVIOUS_TURNS}}
+
+YOUR PART: the conversation about topic {{SECTION_NUMBER}} of {{SECTION_COUNT}}: {{SECTION_HEADING}}
+- A speaks first and moves the conversation to this topic in one short, plain bridge (if the last turn above asked something, answer it in half a sentence first). Do not continue the previous topic, do not invent links between this topic and the previous one, do not repeat the last turn, and do not say «переходим к следующей теме».
+- The last turn of your part is B's.
+- Cover what the SOURCE says: the main facts, how it works, why it matters, where people disagree. Skip minor details and minor figures. Do not touch the other topics of the list.
+- If this part holds several separate stories, move between them with a plain phrase («Ещё одна история…», «И последнее в этой теме…»). Do not invent links between unrelated stories.
+- Length: {{TARGET_TURNS}} turns, about {{TARGET_CHARS}} characters in total. Most turns one or two sentences; B's turns are usually shorter than A's.
+- Stop when the topic is covered: no farewell, no teaser of the next topic, no summing-up slogan.
+
+{{RULES}}

@@ -1,0 +1,24 @@
+Below is part of the script of a Russian-language podcast in which two hosts, {{HOST_A}} and {{HOST_B}}, talk through a written tech review. A speech synthesizer reads every word aloud. Some lines must be rewritten; the problems are listed at the end. {{HOST_A}} is a woman and speaks of herself in the feminine («я согласна», «я поняла»); {{HOST_B}} is a man.
+
+Rewrite ONLY the listed lines. For each of them:
+- Fix exactly the named problem and nothing else.
+  - An unsupported fact: remove the unsupported specific or restate the point without it. Never replace it with another specific, never invent a source or a quote. If the whole line is an invented claim, turn it into a neutral reaction to the previous line.
+  - A speech rule: rewrite the words so the rule holds (numbers in words, Cyrillic transcription, no abbreviations, and so on) and the meaning stays the same. Never add a new fact, time, date or schedule when you lengthen a line.
+- Keep the speaker, the role of the line in the conversation (if it answers a question it still answers it, if it asks it still asks), and about the same length.
+- Do not mention the problem, the rules or the script in the line itself.
+- The rewritten line must follow all of these rules:
+{{SPEECH_RULES}}
+
+Respond with ONLY the rewritten lines, one per line, as "<number>|<text>", for example:
+17|Да, и это заметно дороже прошлой версии.
+No other text.
+
+SOURCE (the only facts the hosts may use):
+{{SOURCE}}
+{{NAMES}}
+
+SCRIPT:
+{{NUMBERED_SCRIPT}}
+
+LINES TO REWRITE:
+{{PROBLEMS}}

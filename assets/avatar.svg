@@ -1,0 +1,50 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg" role="img">
+  <title>Signal distillation avatar</title>
+  <desc>Faint cyan-violet streams converge into a glowing white AI core that emits bold gold signal beams, on a dark indigo square for circular cropping.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#16224C"/>
+      <stop offset="1" stop-color="#0A0E24"/>
+    </linearGradient>
+    <linearGradient id="stream" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22D3EE"/>
+      <stop offset="1" stop-color="#7C5CFF"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#46E4F2" stop-opacity="0.6"/>
+      <stop offset="1" stop-color="#46E4F2" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="0" y="0" width="512" height="512" fill="url(#bg)"/>
+
+  <g fill="none" stroke="url(#stream)" stroke-width="4.5" stroke-linecap="round" opacity="0.5">
+    <path d="M140 176 Q220 216 236 256"/>
+    <path d="M140 216 Q226 238 236 256"/>
+    <path d="M140 256 L236 256"/>
+    <path d="M140 296 Q226 274 236 256"/>
+    <path d="M140 336 Q220 296 236 256"/>
+  </g>
+  <g fill="#67E0F2" opacity="0.75">
+    <circle cx="140" cy="176" r="5"/>
+    <circle cx="140" cy="216" r="5"/>
+    <circle cx="140" cy="256" r="5"/>
+    <circle cx="140" cy="296" r="5"/>
+    <circle cx="140" cy="336" r="5"/>
+  </g>
+
+  <g fill="none" stroke="#FFB23E" stroke-width="9" stroke-linecap="round">
+    <path d="M250 256 L372 196"/>
+    <path d="M252 256 L388 256"/>
+    <path d="M250 256 L372 316"/>
+  </g>
+  <g fill="#FFC76B">
+    <circle cx="372" cy="196" r="7"/>
+    <circle cx="388" cy="256" r="7"/>
+    <circle cx="372" cy="316" r="7"/>
+  </g>
+
+  <circle cx="236" cy="256" r="50" fill="url(#glow)"/>
+  <circle cx="236" cy="256" r="32" fill="none" stroke="#2CE0E6" stroke-opacity="0.28" stroke-width="1.5"/>
+  <circle cx="236" cy="256" r="17" fill="#F8FEFF" stroke="#2CE0E6" stroke-width="2.2"/>
+</svg>

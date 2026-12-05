@@ -1,0 +1,15 @@
+.env
+internal/web/dist/*
+!internal/web/dist/.gitkeep
+web/node_modules
+web/dist
+
+# Local credentials and data.
+.env.*
+!.env.example
+data/
+
+# Local build output and per-user settings.
+/summarizator
+.DS_Store
+.claude/settings.local.json

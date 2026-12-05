@@ -1,0 +1,682 @@
+[
+ {
+  "name": "simonw",
+  "label": "Simon Willison",
+  "url": "https://simonwillison.net/atom/entries/",
+  "section": "ai",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "karpathy",
+  "label": "Karpathy",
+  "url": "https://karpathy.bearblog.dev/feed/",
+  "section": "ai",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "mitchellh",
+  "label": "Mitchell Hashimoto",
+  "url": "https://mitchellh.com/feed.xml",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "antirez",
+  "label": "antirez",
+  "url": "https://antirez.com/rss",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "danluu",
+  "label": "Dan Luu",
+  "url": "https://danluu.com/atom.xml",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "ronacher",
+  "label": "Armin Ronacher",
+  "url": "https://lucumr.pocoo.org/feed.atom",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "thorstenball",
+  "label": "Thorsten Ball",
+  "url": "https://registerspill.thorstenball.com/feed",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "hillelwayne",
+  "label": "Hillel Wayne",
+  "url": "https://buttondown.com/hillelwayne/rss",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "brooker",
+  "label": "Marc Brooker",
+  "url": "https://brooker.co.za/blog/rss.xml",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "muratbuffalo",
+  "label": "Murat Demirbas",
+  "url": "http://muratbuffalo.blogspot.com/feeds/posts/default",
+  "section": "research",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "lethain",
+  "label": "Will Larson",
+  "url": "https://lethain.com/feeds/",
+  "section": "world",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "charitymajors",
+  "label": "Charity Majors",
+  "url": "https://charity.wtf/feed/",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "drewdevault",
+  "label": "Drew DeVault",
+  "url": "https://drewdevault.com/blog/index.xml",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "xeiaso",
+  "label": "Xe Iaso",
+  "url": "https://xeiaso.net/blog.rss",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "geerling",
+  "label": "Jeff Geerling",
+  "url": "https://www.jeffgeerling.com/blog.xml",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "raschka",
+  "label": "Sebastian Raschka",
+  "url": "https://magazine.sebastianraschka.com/feed",
+  "section": "ai",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "interconnects",
+  "label": "Interconnects",
+  "url": "https://www.interconnects.ai/feed",
+  "section": "ai",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "ghuntley",
+  "label": "Geoffrey Huntley",
+  "url": "https://ghuntley.com/rss/",
+  "section": "ai",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "lcamtuf",
+  "label": "lcamtuf",
+  "url": "https://lcamtuf.substack.com/feed",
+  "section": "world",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "bendersky",
+  "label": "Eli Bendersky",
+  "url": "https://eli.thegreenplace.net/feeds/all.atom.xml",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "bitfield",
+  "label": "Bitfield (Go)",
+  "url": "https://bitfieldconsulting.com/posts?format=rss",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "tbray",
+  "label": "Tim Bray",
+  "url": "https://www.tbray.org/ongoing/ongoing.atom",
+  "section": "world",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "jvns",
+  "label": "Julia Evans",
+  "url": "https://jvns.ca/atom.xml",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "matklad",
+  "label": "matklad",
+  "url": "https://matklad.github.io/feed.xml",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "tonsky",
+  "label": "tonsky",
+  "url": "https://tonsky.me/atom.xml",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "rsc",
+  "label": "Russ Cox",
+  "url": "https://research.swtch.com/feed.atom",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "robpike",
+  "label": "Rob Pike",
+  "url": "https://commandcenter.blogspot.com/feeds/posts/default",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "brendangregg",
+  "label": "Brendan Gregg",
+  "url": "https://www.brendangregg.com/blog/rss.xml",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "yegge",
+  "label": "Steve Yegge",
+  "url": "https://steve-yegge.medium.com/feed",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "chipsandcheese",
+  "label": "Chips and Cheese",
+  "url": "https://chipsandcheese.com/feed/",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "cloudflare",
+  "label": "Cloudflare",
+  "url": "https://blog.cloudflare.com/rss/",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1
+ },
+ {
+  "name": "tailscale",
+  "label": "Tailscale",
+  "url": "https://tailscale.com/blog/index.xml",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "flyio",
+  "label": "Fly.io",
+  "url": "https://fly.io/blog/feed.xml",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "jepsen",
+  "label": "Jepsen",
+  "url": "https://jepsen.io/blog.rss",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "goblog",
+  "label": "Go blog",
+  "url": "https://go.dev/blog/feed.atom",
+  "section": "dev",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "k8sblog",
+  "label": "Kubernetes blog",
+  "url": "https://kubernetes.io/feed.xml",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "hablog",
+  "label": "Home Assistant",
+  "url": "https://www.home-assistant.io/atom.xml",
+  "section": "infra",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "anthropic-eng",
+  "label": "Anthropic Engineering",
+  "url": "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml",
+  "section": "ai",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "lwn",
+  "label": "LWN",
+  "url": "https://lwn.net/headlines/rss",
+  "section": "infra",
+  "interval": "1h",
+  "max_age": "72h",
+  "max_per_poll": 3,
+  "exclude": "\\[\\$\\]"
+ },
+ {
+  "name": "phoronix",
+  "label": "Phoronix",
+  "url": "https://www.phoronix.com/rss.php",
+  "section": "infra",
+  "interval": "1h",
+  "max_age": "48h",
+  "max_per_poll": 2,
+  "include": "(?i)nvidia|radeon|rocm|cuda|\\bgpu|linux 7\\.|kernel|io_uring|bcachefs|btrfs"
+ },
+ {
+  "name": "tildes",
+  "label": "Tildes ~comp",
+  "url": "https://tildes.net/~comp/topics.rss",
+  "section": "world",
+  "interval": "2h",
+  "max_age": "72h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "projectzero",
+  "label": "Project Zero",
+  "url": "https://googleprojectzero.blogspot.com/feeds/posts/default",
+  "section": "security",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "trailofbits",
+  "label": "Trail of Bits",
+  "url": "https://blog.trailofbits.com/feed/",
+  "section": "security",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "tldrsec",
+  "label": "tl;dr sec",
+  "url": "https://rss.beehiiv.com/feeds/xgTKUmMmUm.xml",
+  "section": "security",
+  "interval": "6h",
+  "max_age": "168h",
+  "max_per_poll": 1
+ },
+ {
+  "name": "objective-see",
+  "label": "Objective-See",
+  "url": "https://objective-see.org/rss.xml",
+  "section": "security",
+  "interval": "6h",
+  "max_age": "168h",
+  "max_per_poll": 1
+ },
+ {
+  "name": "oss-security",
+  "label": "oss-security",
+  "url": "https://seclists.org/rss/oss-sec.rss",
+  "section": "security",
+  "interval": "1h",
+  "max_age": "48h",
+  "max_per_poll": 2,
+  "include": "(?i)kubernetes|k8s|containerd|runc|\\bgo(lang)?\\b|openssh|ssh|wireguard|kernel|glibc|sudo|systemd|nginx|envoy|postgres|clickhouse|keycloak|minio|xz|curl|openssl|docker|qemu|kvm|proxmox|routeros|mikrotik|home assistant|zigbee"
+ },
+ {
+  "name": "rel-argocd",
+  "label": "Argo CD",
+  "url": "https://github.com/argoproj/argo-cd/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-envoy-gw",
+  "label": "Envoy Gateway",
+  "url": "https://github.com/envoyproxy/gateway/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-crossplane",
+  "label": "Crossplane",
+  "url": "https://github.com/crossplane/crossplane/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-kubernetes",
+  "label": "Kubernetes",
+  "url": "https://github.com/kubernetes/kubernetes/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-metallb",
+  "label": "MetalLB",
+  "url": "https://github.com/metallb/metallb/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-terragrunt",
+  "label": "Terragrunt",
+  "url": "https://github.com/gruntwork-io/terragrunt/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-terraform",
+  "label": "Terraform",
+  "url": "https://github.com/hashicorp/terraform/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-hass",
+  "label": "Home Assistant",
+  "url": "https://github.com/home-assistant/core/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-z2m",
+  "label": "Zigbee2MQTT",
+  "url": "https://github.com/Koenkk/zigbee2mqtt/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-singbox",
+  "label": "sing-box",
+  "url": "https://github.com/SagerNet/sing-box/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-xray",
+  "label": "Xray-core",
+  "url": "https://github.com/XTLS/Xray-core/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^Xray-core v\\d+\\.\\d+\\.\\d+$"
+ },
+ {
+  "name": "rel-amneziawg",
+  "label": "AmneziaWG",
+  "url": "https://github.com/amnezia-vpn/amneziawg-go/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-vllm",
+  "label": "vLLM",
+  "url": "https://github.com/vllm-project/vllm/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-ollama",
+  "label": "Ollama",
+  "url": "https://github.com/ollama/ollama/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-stalwart",
+  "label": "Stalwart",
+  "url": "https://github.com/stalwartlabs/stalwart/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-keycloak",
+  "label": "Keycloak",
+  "url": "https://github.com/keycloak/keycloak/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-clickhouse",
+  "label": "ClickHouse",
+  "url": "https://github.com/ClickHouse/ClickHouse/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^Release v\\d+\\.\\d+\\.1\\.\\d+-stable$"
+ },
+ {
+  "name": "rel-claude-code",
+  "label": "Claude Code",
+  "url": "https://github.com/anthropics/claude-code/releases.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "^v?\\d+\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-go",
+  "label": "Go",
+  "url": "https://github.com/golang/go/tags.atom",
+  "section": "releases",
+  "interval": "3h",
+  "max_age": "168h",
+  "max_per_poll": 1,
+  "include": "go1\\.\\d+\\.0$"
+ },
+ {
+  "name": "rel-routeros",
+  "label": "RouterOS",
+  "url": "https://mikrotik.com/current.rss",
+  "section": "releases",
+  "interval": "6h",
+  "max_age": "336h",
+  "max_per_poll": 1
+ },
+ {
+  "name": "rel-proxmox",
+  "label": "Proxmox",
+  "url": "https://forum.proxmox.com/forums/announcements.7/index.rss",
+  "section": "releases",
+  "interval": "6h",
+  "max_age": "336h",
+  "max_per_poll": 1
+ },
+ {
+  "name": "ntcparty",
+  "label": "ntc.party",
+  "url": "https://ntc.party/latest.rss",
+  "section": "security",
+  "interval": "2h",
+  "max_age": "72h",
+  "max_per_poll": 2
+ },
+ {
+  "name": "opennet",
+  "label": "OpenNET",
+  "url": "https://www.opennet.ru/opennews/opennews_all_utf.rss",
+  "section": "infra",
+  "interval": "1h",
+  "max_age": "48h",
+  "max_per_poll": 2,
+  "include": "(?i)kubernetes|k8s|containerd|runc|\\bgo(lang)?\\b|openssh|ssh|wireguard|kernel|glibc|sudo|systemd|nginx|envoy|postgres|clickhouse|keycloak|minio|xz|curl|openssl|docker|qemu|kvm|proxmox|routeros|mikrotik|home assistant|zigbee|ркн|блокир|vpn|dpi|тспу"
+ },
+ {
+  "name": "ilyabirman",
+  "label": "Илья Бирман",
+  "url": "https://ilyabirman.ru/meanwhile/rss/",
+  "section": "world",
+  "interval": "6h",
+  "max_age": "168h",
+  "max_per_poll": 1
+ },
+ {
+  "name": "habr-go",
+  "label": "Habr · Go",
+  "url": "https://habr.com/ru/rss/hubs/go/articles/top/weekly/?fl=ru",
+  "section": "dev",
+  "interval": "6h",
+  "max_age": "168h",
+  "max_per_poll": 1
+ },
+ {
+  "name": "habr-k8s",
+  "label": "Habr · Kubernetes",
+  "url": "https://habr.com/ru/rss/hubs/kubernetes/articles/top/weekly/?fl=ru",
+  "section": "infra",
+  "interval": "6h",
+  "max_age": "168h",
+  "max_per_poll": 1
+ },
+ {
+  "name": "habr-infosec",
+  "label": "Habr · ИБ",
+  "url": "https://habr.com/ru/rss/hubs/infosecurity/articles/top/weekly/?fl=ru",
+  "section": "security",
+  "interval": "6h",
+  "max_age": "168h",
+  "max_per_poll": 1
+ }
+]
