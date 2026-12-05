@@ -196,6 +196,12 @@ dives), `internal/podcast` (script, judge, TTS rendering),
 - One process; two replicas are safe (claims in Postgres) but do the same work.
 - The report headings, the site and the podcast are Russian.
 
+## Contributing
+
+Read [AGENTS.md](AGENTS.md) before you change the code: it has the layout,
+the commands and the rules. Write comments, commit messages and documentation
+in ASD-STE100 Simplified Technical English.
+
 ## License
 
 [MIT](LICENSE)
