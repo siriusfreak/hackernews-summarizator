@@ -9,7 +9,7 @@ RUN npm ci || npm install
 COPY web/ ./
 RUN npm run build
 
-FROM golang:1.25-alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 
 WORKDIR /app
 COPY go.mod go.sum ./
@@ -18,10 +18,10 @@ COPY . .
 COPY --from=ui /ui/dist ./internal/web/dist
 RUN CGO_ENABLED=0 go build -o /summarizator ./cmd/summarizator
 
-FROM alpine:3.20
+FROM alpine:3.23
 
-# ffmpeg encodes the podcast (loudnorm + libmp3lame; Alpine 3.20 ships
-# ffmpeg 6.1 with both).
+# ffmpeg encodes the podcast (loudnorm + libmp3lame; Alpine ships
+# both).
 RUN apk add --no-cache ca-certificates tzdata ffmpeg
 COPY --from=builder /summarizator /usr/local/bin/summarizator
 

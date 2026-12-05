@@ -161,6 +161,8 @@ repository, and without it Russian stress will be worse.
 
 ## Development
 
+You need Go 1.27.4 or later and Node.js 22 or later (for the site).
+
 ```bash
 make test                 # go test ./...
 docker compose up -d postgres
